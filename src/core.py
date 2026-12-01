@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import time
 from dataclasses import dataclass, field
@@ -80,6 +81,9 @@ class ValidationReport:
     missing_required: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     error_message: Optional[str] = None
+    has_org_group: bool = False
+    detected_trace_attributes: List[str] = field(default_factory=list)
+    detected_event_attributes: List[str] = field(default_factory=list)
 
 
 class EventLogContext:
@@ -281,13 +285,14 @@ class EventLogContext:
 
 
 def get_environment_info() -> Dict[str, str]:
-    """Returns Python, PM4Py, Pandas, and PySide6 versions for reproducibility (Section 7.1)."""
+    """Returns Python, PM4Py, Pandas, PySide6, and Graphviz info for reproducibility."""
     return {
         "Python": sys.version.split()[0],
         "PM4Py": _pkg_version("pm4py"),
         "Pandas": _pkg_version("pandas"),
         "PySide6": _pkg_version("PySide6", fallback="not installed"),
         "r4pm (XES accelerator)": _pkg_version("r4pm", fallback="not installed"),
+        "Graphviz (dot)": "terpasang" if shutil.which("dot") else "tidak terdeteksi (renderer Qt native)",
     }
 
 
@@ -568,7 +573,11 @@ def load_and_validate_xes(
             "Atribut 'lifecycle:transition' tidak tersedia di file XES ini; semua event akan dianggap sebagai 'complete'."
         )
 
-    # Validate optional columns: org:resource
+    # Validate optional columns: org:resource & org:group
+    has_org_group = False
+    if "org:group" in cols:
+        has_org_group = any(is_valid_resource(v) for v in df["org:group"].dropna().unique())
+
     has_res = False
     if "org:resource" in cols:
         has_res = any(is_valid_resource(v) for v in df["org:resource"].dropna().unique())
@@ -577,11 +586,25 @@ def load_and_validate_xes(
                 "Kolom 'org:resource' ada di berkas XES tetapi 100% nilainya kosong/tidak valid; analisis same-resource (Exercise 11.18) tidak akan menemukan resource yang valid."
             )
     else:
-        warnings.append(
-            "Atribut 'org:resource' tidak tersedia di file XES ini; analisis same-resource (Exercise 11.18) tidak akan menemukan resource yang valid."
-        )
+        if has_org_group:
+            warnings.append(
+                "Atribut 'org:resource' tidak tersedia di file XES ini (tersedia 'org:group'); analisis same-resource (Exercise 11.18) membutuhkan 'org:resource'."
+            )
+        else:
+            warnings.append(
+                "Atribut 'org:resource' tidak tersedia di file XES ini; analisis same-resource (Exercise 11.18) tidak akan menemukan resource yang valid."
+            )
 
     has_offer = "OfferID" in cols
+    internal_cols = {"case:concept:name", "concept:name", "time:timestamp", "_event_idx", "_trace_pos"}
+    detected_trace_attrs = [
+        c for c in cols
+        if c.startswith("case:") and c != "case:concept:name" and df[c].notna().any()
+    ]
+    detected_event_attrs = [
+        c for c in cols
+        if not c.startswith("case:") and c not in internal_cols and df[c].notna().any()
+    ]
 
     total_cases = len(case_uniques)
     total_events = int(len(df))
@@ -606,6 +629,9 @@ def load_and_validate_xes(
         has_offer_id=has_offer,
         lifecycle_values=lc_values,
         warnings=warnings,
+        has_org_group=has_org_group,
+        detected_trace_attributes=detected_trace_attrs,
+        detected_event_attributes=detected_event_attrs,
     )
 
     context = EventLogContext(

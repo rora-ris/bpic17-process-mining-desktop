@@ -1,4 +1,4 @@
-"""Main entrypoint for the BPIC17 Event Log Analysis Desktop Application."""
+"""Main entrypoint for the Process Mining Event Log Desktop Analyzer."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from src.gui import MainWindow
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Aplikasi Desktop Analisis Event Log BPIC17 (Latihan Bab 11 FBPM — Python & PM4Py)"
+        description="Aplikasi Desktop Process Mining General-Purpose (Python & PM4Py — Tahap 1 & Tahap 2)"
     )
     parser.add_argument(
         "--file",
@@ -29,15 +29,22 @@ def main() -> int:
         action="store_true",
         help="Muat log sintetis pengujian edge cases (10 case) saat aplikasi dibuka.",
     )
+    parser.add_argument(
+        "--sepsis",
+        action="store_true",
+        help="Muat dataset Sepsis Cases Event Log (Exercise 11.10) saat aplikasi dibuka.",
+    )
     args = parser.parse_args()
 
     app = QApplication(sys.argv)
-    app.setApplicationName("BPIC17 Event Log Desktop Analyzer")
+    app.setApplicationName("Process Mining Desktop Analyzer")
     window = MainWindow()
     window.show()
 
     if args.synthetic:
         window.on_load_synthetic_log()
+    elif args.sepsis:
+        window.on_load_sepsis()
     elif args.file and os.path.exists(args.file):
         window.start_analysis(args.file)
 

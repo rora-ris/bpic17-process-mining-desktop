@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime
-from typing import Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import pandas as pd
 
@@ -16,6 +17,9 @@ from .analyzer import (
     OverviewResult,
 )
 from .core import EventLogContext, get_environment_info
+
+if TYPE_CHECKING:
+    from .discovery import DiscoveryRunResult
 
 
 def build_summary_dataframe(
@@ -301,7 +305,7 @@ def generate_html_report(
 <html lang="id">
 <head>
 <meta charset="utf-8">
-<title>Laporan Analisis Event Log BPIC17 — Bab 11 FBPM</title>
+<title>Laporan Analisis Event Log — {ctx.report.file_name}</title>
 <style>
   body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #f8fafc; color: #0f172a; margin: 24px; line-height: 1.5; }}
   h1 {{ color: #1e3a8a; border-bottom: 2px solid #cbd5e1; padding-bottom: 8px; }}
@@ -315,7 +319,7 @@ def generate_html_report(
 </style>
 </head>
 <body>
-  <h1>Laporan Analisis Event Log BPIC17 (Latihan Bab 11 FBPM)</h1>
+  <h1>Laporan Analisis Event Log — {ctx.report.file_name}</h1>
   <div class="card">
     <p><strong>Berkas Dataset:</strong> {ctx.report.file_name} ({ctx.report.file_size_mb:.2f} MB) |
        <strong>Total Case:</strong> {ov.total_cases:,} |
@@ -353,3 +357,52 @@ def generate_html_report(
 </body>
 </html>
 """
+
+
+def build_discovery_metrics_dataframe(result: "DiscoveryRunResult") -> pd.DataFrame:
+    """Builds a structured single-row summary DataFrame for a process discovery run."""
+    err_reasons = []
+    if result.soundness.error:
+        err_reasons.append(f"Soundness: {result.soundness.error}")
+    for m in (result.fitness, result.precision, result.generalization, result.simplicity):
+        if m.error:
+            err_reasons.append(f"{m.name}: {m.error}")
+
+    row = {
+        "Dataset": result.source_file_name,
+        "Algoritma": result.algorithm_name,
+        "Parameter": json.dumps(result.parameters, ensure_ascii=False),
+        "Cakupan Data": result.subset_label,
+        "Is Subset": result.is_subset,
+        "Evaluated Cases": result.evaluated_cases,
+        "Evaluated Events": result.evaluated_events,
+        "Evaluated Activities": result.evaluated_activities,
+        "PM4Py Version": result.pm4py_version,
+        "Discovery Time (s)": round(result.discovery_time_seconds, 6),
+        "Evaluation Time (s)": round(result.evaluation_time_seconds, 6) if result.evaluation_time_seconds is not None else None,
+        "Places": result.num_places,
+        "Transitions": result.num_transitions,
+        "Visible Transitions": result.num_visible_transitions,
+        "Silent Transitions": result.num_silent_transitions,
+        "Arcs": result.num_arcs,
+        "Initial Marking": result.initial_marking_text,
+        "Final Marking": result.final_marking_text,
+        "Soundness": result.soundness.display_label(),
+        "Soundness Diagnostics": " | ".join(result.soundness.diagnostics_summary),
+        "Fitness (log_fitness)": round(result.fitness.value, 6) if result.fitness.status == "ok" and result.fitness.value is not None else "N/A",
+        "Precision": round(result.precision.value, 6) if result.precision.status == "ok" and result.precision.value is not None else "N/A",
+        "Generalization": round(result.generalization.value, 6) if result.generalization.status == "ok" and result.generalization.value is not None else "N/A",
+        "Simplicity": round(result.simplicity.value, 6) if result.simplicity.status == "ok" and result.simplicity.value is not None else "N/A",
+        "Failure Notes": " ; ".join(err_reasons) if err_reasons else "",
+    }
+    return pd.DataFrame([row])
+
+
+def export_discovery_metrics_csv(path: str, result: "DiscoveryRunResult") -> str:
+    """Exports process discovery configuration, Petri net stats, and quality metrics to CSV."""
+    out_dir = os.path.dirname(os.path.abspath(path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    df = build_discovery_metrics_dataframe(result)
+    df.to_csv(path, index=False, encoding="utf-8-sig")
+    return path

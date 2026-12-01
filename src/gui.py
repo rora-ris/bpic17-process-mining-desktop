@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -52,6 +53,7 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QStatusBar,
     QStyle,
@@ -83,12 +85,20 @@ from .core import (
     is_valid_resource,
     load_and_validate_xes,
 )
+from .discovery import (
+    DiscoveryRunResult,
+    build_metric_interpretation,
+    evaluate_discovered_model,
+    run_process_discovery,
+)
 from .exporter import (
     build_summary_dataframe,
     export_all_to_directory,
+    export_discovery_metrics_csv,
     generate_html_report,
     get_export_target_dataframe,
 )
+from .petri_view import PetriNetGraphicsView
 from .synthetic import generate_synthetic_xes_file
 
 # ======================================================================
@@ -570,6 +580,12 @@ class BadgeStatus(QLabel):
             self.setStyleSheet(
                 f"background-color: {BLUE_BG}; color: {BLUE_LINK}; "
                 f"border: 1px solid {BLUE_BORDER}; border-radius: 8px; "
+                f"padding: 4px 14px; font-size: 13px; font-weight: 700;"
+            )
+        elif status == "idle":
+            self.setStyleSheet(
+                f"background-color: {BG_SURFACE_MUTED}; color: {TEXT_MUTED}; "
+                f"border: 1px solid {BORDER}; border-radius: 8px; "
                 f"padding: 4px 14px; font-size: 13px; font-weight: 700;"
             )
         else:
@@ -1069,26 +1085,27 @@ class Corong1115Widget(QWidget):
 # DIALOGS (INFO, ABOUT, ACTIVITIES, FAST/SLOW, EXPORT)
 # ======================================================================
 class AboutDialog(QDialog):
-    """About dialog showing environment versions (PDF Section 7.1)."""
+    """About dialog showing environment versions (Tahap 1 & Tahap 2)."""
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setWindowTitle("Tentang BPIC17 Analyzer")
-        self.setFixedSize(480, 360)
+        self.setWindowTitle("Tentang Process Mining Analyzer")
+        self.setFixedSize(500, 390)
         self.setStyleSheet(f"background-color: {BG_CARD}; color: {TEXT_PRIMARY};")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(16)
 
-        title = QLabel("BPIC17 Event Log Analyzer")
+        title = QLabel("Process Mining Desktop Analyzer")
         title.setStyleSheet(f"font-size: 18px; font-weight: 700; color: {TEXT_PRIMARY};")
         layout.addWidget(title)
 
         desc = QLabel(
-            "Aplikasi Desktop Process Mining untuk menjawab Latihan Bab 11 "
-            "Buku Fundamentals of Business Process Management (FBPM) menggunakan Python & PM4Py.\n\n"
-            "Tugas Proyek Tahap 1 Penambangan Data."
+            "Aplikasi Desktop Process Mining General-Purpose berbasis Python & PM4Py "
+            "untuk eksplorasi event log XES, analisis Bab 11 FBPM (BPIC17), serta "
+            "Process Discovery (Alpha Miner & Inductive Miner), pemeriksaan soundness, "
+            "dan evaluasi kualitas model (Exercise 11.10 / Sepsis Cases)."
         )
         desc.setWordWrap(True)
         desc.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 13px; line-height: 1.4;")
@@ -1568,16 +1585,16 @@ class ChecklistDrawer(QFrame):
         c_layout.setContentsMargins(0, 0, 0, 0)
         c_layout.setSpacing(10)
 
-        # 10 checklist items (tanpa penomoran dekoratif)
+        # 10 checklist items Tahap 1 (tanpa penomoran dekoratif; indeks tab diperbarui dengan tab Process Discovery di indeks 1)
         self.items_data = [
             ("Aplikasi dibuka tanpa modifikasi kode", True, 0),
             ("BPIC17 XES diimpor dan overview tampil", False, 0),
-            ("11.7 A dan B terjawab", False, 1),
-            ("11.7 C, D, E menampilkan filter, jumlah, durasi", False, 1),
-            ("11.15 menampilkan case dengan fraud 2x complete", False, 2),
-            ("11.18 menampilkan bukti resource sama", False, 2),
-            ("11.22 menampilkan count, persentase, order", False, 3),
-            ("Case Explorer dan ekspor CSV berfungsi", False, 4),
+            ("11.7 A dan B terjawab", False, 2),
+            ("11.7 C, D, E menampilkan filter, jumlah, durasi", False, 2),
+            ("11.15 menampilkan case dengan fraud 2x complete", False, 3),
+            ("11.18 menampilkan bukti resource sama", False, 3),
+            ("11.22 menampilkan count, persentase, order", False, 4),
+            ("Case Explorer dan ekspor CSV berfungsi", False, 5),
             ("Log sintetis edge cases dimuat", False, 0),
             ("Seluruh anggota dapat menjelaskan bagiannya", False, 0),
         ]
@@ -1608,6 +1625,42 @@ class ChecklistDrawer(QFrame):
             self.checkboxes.append(cb)
             c_layout.addLayout(row)
 
+        div_t2 = QFrame()
+        div_t2.setFixedHeight(1)
+        div_t2.setStyleSheet(f"background-color: {BORDER}; border: none; margin-top: 8px;")
+        c_layout.addWidget(div_t2)
+
+        lbl_t2 = QLabel("Progres Tahap 2 (Exercise 11.10)")
+        lbl_t2.setStyleSheet(f"background: transparent; border: none; color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 700; margin-top: 6px;")
+        c_layout.addWidget(lbl_t2)
+
+        t2_items = [
+            ("Sepsis Log diimpor dan ringkasan tampil", 0),
+            ("Alpha Miner menghasilkan Petri net", 1),
+            ("Inductive Miner menghasilkan Petri net", 1),
+            ("Soundness dan 4 metrik kualitas dievaluasi", 1),
+            ("Ekspor gambar Petri net atau metrik CSV", 1),
+        ]
+        self.tahap2_checkboxes: List[QCheckBox] = []
+        for text, target_tab in t2_items:
+            row = QHBoxLayout()
+            cb = QCheckBox(text)
+            cb.setChecked(False)
+            cb.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            cb.setFocusPolicy(Qt.NoFocus)
+            cb.setStyleSheet(f"QCheckBox {{ color: {TEXT_PRIMARY}; font-size: 13px; spacing: 8px; }}")
+            row.addWidget(cb, stretch=1)
+
+            btn_goto = QPushButton("Buka")
+            btn_goto.setFixedSize(50, 24)
+            btn_goto.setStyleSheet(
+                f"background-color: transparent; border: none; color: {BLUE_LINK}; font-size: 12px; font-weight: 600;"
+            )
+            btn_goto.clicked.connect(lambda _, t=target_tab: self.navigate_to_tab.emit(t))
+            row.addWidget(btn_goto)
+            self.tahap2_checkboxes.append(cb)
+            c_layout.addLayout(row)
+
         c_layout.addStretch()
         scroll.setWidget(container)
         layout.addWidget(scroll)
@@ -1621,6 +1674,11 @@ class ChecklistDrawer(QFrame):
         is_bpic17: bool = False,
         is_synthetic: bool = False,
         exported: bool = False,
+        is_sepsis: bool = False,
+        has_alpha: bool = False,
+        has_inductive: bool = False,
+        has_eval: bool = False,
+        disc_exported: bool = False,
     ) -> None:
         self.checkboxes[0].setChecked(True)  # Item 1 always true
         self.checkboxes[1].setChecked(has_data and (is_bpic17 or self.checkboxes[1].isChecked()))
@@ -1632,6 +1690,12 @@ class ChecklistDrawer(QFrame):
         if exported:
             self.checkboxes[7].setChecked(True)
         self.checkboxes[8].setChecked(is_synthetic or self.checkboxes[8].isChecked())
+
+        self.tahap2_checkboxes[0].setChecked(is_sepsis or self.tahap2_checkboxes[0].isChecked())
+        self.tahap2_checkboxes[1].setChecked(has_alpha or self.tahap2_checkboxes[1].isChecked())
+        self.tahap2_checkboxes[2].setChecked(has_inductive or self.tahap2_checkboxes[2].isChecked())
+        self.tahap2_checkboxes[3].setChecked(has_eval or self.tahap2_checkboxes[3].isChecked())
+        self.tahap2_checkboxes[4].setChecked(disc_exported or self.tahap2_checkboxes[4].isChecked())
         self._recompute_progress()
 
     def _recompute_progress(self) -> None:
@@ -1758,24 +1822,91 @@ class AnalysisWorker(QThread):
             self.failed_error.emit(f"Kesalahan saat analisis: {str(exc)}\n{traceback.format_exc()}")
 
 
+class DiscoveryWorker(QThread):
+    """Background worker thread for PM4Py process discovery and model quality evaluation."""
+
+    progress_changed = Signal(int, str)
+    finished_discovery = Signal(object)
+    failed_error = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        mode: str,
+        context: Optional[EventLogContext] = None,
+        algorithm: str = "alpha",
+        noise_threshold: float = 0.0,
+        max_cases: Optional[int] = None,
+        existing_result: Optional[DiscoveryRunResult] = None,
+    ):
+        super().__init__()
+        self.mode = mode  # "discover", "evaluate", "both"
+        self.context = context
+        self.algorithm = algorithm
+        self.noise_threshold = noise_threshold
+        self.max_cases = max_cases
+        self.existing_result = existing_result
+
+    def run(self) -> None:
+        try:
+            if self.mode in ("discover", "both"):
+                if self.context is None:
+                    raise ValueError("Event log belum dimuat.")
+                res = run_process_discovery(
+                    self.context,
+                    algorithm=self.algorithm,
+                    noise_threshold=self.noise_threshold,
+                    max_cases=self.max_cases,
+                    progress_callback=lambda pct, msg: self.progress_changed.emit(
+                        int(pct * 0.45) if self.mode == "both" else pct, msg
+                    ),
+                )
+            else:
+                if self.existing_result is None:
+                    raise ValueError("Belum ada model Petri net yang dapat dievaluasi.")
+                res = self.existing_result
+
+            if self.mode in ("evaluate", "both"):
+                base = 45 if self.mode == "both" else 0
+                span = 55 if self.mode == "both" else 100
+                res = evaluate_discovered_model(
+                    res,
+                    progress_callback=lambda pct, msg: self.progress_changed.emit(
+                        base + int(pct * span / 100.0), msg
+                    ),
+                )
+
+            self.progress_changed.emit(100, "Selesai")
+            self.finished_discovery.emit(res)
+        except Exception as exc:
+            self.failed_error.emit(f"Proses discovery/evaluasi gagal: {str(exc)}\n{traceback.format_exc()}")
+
+
 # ======================================================================
 # MAIN APPLICATION WINDOW
 # ======================================================================
 class MainWindow(QMainWindow):
-    """Main Application Window for BPIC17 Analyzer (PySide6 Desktop)."""
+    """Main Application Window for Process Mining Desktop Analyzer (PySide6)."""
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("BPIC17 Event Log Desktop Analyzer")
-        self.resize(1280, 800)
+        self.setWindowTitle("Process Mining Desktop Analyzer")
+        self.resize(1280, 820)
         self.setMinimumSize(1100, 700)
         self.setStyleSheet(APP_STYLESHEET)
 
         self.bundle: Optional[FullAnalysisBundle] = None
         self.worker: Optional[AnalysisWorker] = None
+        self.discovery_result: Optional[DiscoveryRunResult] = None
+        self.discovery_worker: Optional[DiscoveryWorker] = None
         self.has_exported: bool = False
+        self.has_disc_exported: bool = False
         self.seen_bpic17: bool = False
         self.seen_synthetic: bool = False
+        self.seen_sepsis: bool = False
+        self.seen_alpha: bool = False
+        self.seen_inductive: bool = False
+        self.seen_disc_eval: bool = False
         self.f02_unit: str = "hari"  # "hari", "jam", "detik"
         self.f02_precision: int = 2
         self.selected_117_sub: str = "11.7 A"
@@ -1797,6 +1928,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         if self.worker is not None and self.worker.isRunning():
             self.worker.wait(5000)
+        if self.discovery_worker is not None and self.discovery_worker.isRunning():
+            self.discovery_worker.wait(5000)
         super().closeEvent(event)
 
     def _setup_ui(self) -> None:
@@ -1815,7 +1948,7 @@ class MainWindow(QMainWindow):
         # 1. Header (height 64px, deep navy #0B1F5C)
         self._setup_header(c_layout)
 
-        # 2. Main Tabs (Data, Exercise 11.7, Exercise 11.15 & 11.18, Exercise 11.22, Case Explorer)
+        # 2. Main Tabs (Data, Process Discovery, Exercise 11.7, Exercise 11.15 & 11.18, Exercise 11.22, Case Explorer)
         c_layout.addWidget(self._setup_tab_bar())
 
         # Area isi tab (Stacked or QTabWidget content)
@@ -1825,12 +1958,14 @@ class MainWindow(QMainWindow):
         self.body_stack.setStyleSheet(f"QTabWidget#BodyStack {{ background-color: {BG_CANVAS}; border: none; }}")
 
         self.tab_data = self._create_tab_data()
+        self.tab_discovery = self._create_tab_discovery()
         self.tab_117 = self._create_tab_117()
         self.tab_1518 = self._create_tab_1115_1118()
         self.tab_1122 = self._create_tab_1122()
         self.tab_explorer = self._create_tab_explorer()
 
         self.body_stack.addTab(self.tab_data, "Data")
+        self.body_stack.addTab(self.tab_discovery, "Process Discovery")
         self.body_stack.addTab(self.tab_117, "Exercise 11.7")
         self.body_stack.addTab(self.tab_1518, "Exercise 11.15 & 11.18")
         self.body_stack.addTab(self.tab_1122, "Exercise 11.22")
@@ -1875,7 +2010,7 @@ class MainWindow(QMainWindow):
 
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
-        lbl_title = QLabel("BPIC17 Analyzer")
+        lbl_title = QLabel("Process Mining Analyzer")
         lbl_title.setStyleSheet("background: transparent; border: none; font-size: 18px; font-weight: 700; color: #FFFFFF;")
         title_row.addWidget(lbl_title)
 
@@ -1950,7 +2085,14 @@ class MainWindow(QMainWindow):
         layout.setSpacing(12)
 
         self.tab_buttons: List[QPushButton] = []
-        tab_names = ["Data", "Exercise 11.7", "Exercise 11.15 && 11.18", "Exercise 11.22", "Case Explorer"]
+        tab_names = [
+            "Data",
+            "Process Discovery",
+            "Exercise 11.7",
+            "Exercise 11.15 && 11.18",
+            "Exercise 11.22",
+            "Case Explorer",
+        ]
 
         for i, name in enumerate(tab_names):
             btn = QPushButton(name)
@@ -2061,14 +2203,22 @@ class MainWindow(QMainWindow):
         self.chip_timestamp = ChipStatus("timestamp", is_required=True)
         self.chip_lifecycle = ChipStatus("lifecycle", is_required=False)
         self.chip_resource = ChipStatus("resource", is_required=False)
+        self.chip_org_group = ChipStatus("org:group", is_required=False)
 
         chips_row.addWidget(self.chip_case_id)
         chips_row.addWidget(self.chip_concept_name)
         chips_row.addWidget(self.chip_timestamp)
         chips_row.addWidget(self.chip_lifecycle)
         chips_row.addWidget(self.chip_resource)
+        chips_row.addWidget(self.chip_org_group)
         chips_row.addStretch()
         layout.addLayout(chips_row)
+
+        self.lbl_detected_attrs = QLabel("")
+        self.lbl_detected_attrs.setWordWrap(True)
+        self.lbl_detected_attrs.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 12px;")
+        self.lbl_detected_attrs.setVisible(False)
+        layout.addWidget(self.lbl_detected_attrs)
 
         # Validation warnings banner (hidden when warnings list is empty)
         self.box_warnings = QFrame()
@@ -2271,6 +2421,502 @@ class MainWindow(QMainWindow):
         self.f02_precision = 4 if idx == 1 else 2
         if self.bundle:
             self._refresh_all_numbers_precision()
+
+    # ------------------------------------------------------------------
+    # TAB 2: PROCESS DISCOVERY & EVALUASI MODEL (TAHAP 2 — F09 s/d F12)
+    # ------------------------------------------------------------------
+    def _create_tab_discovery(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(24, 16, 24, 16)
+        layout.setSpacing(12)
+
+        # 1. Control row: Algorithm, Noise threshold, Scope, Action buttons
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(10)
+
+        lbl_algo = QLabel("Algoritma:")
+        lbl_algo.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 13px; font-weight: 600;")
+        ctrl_row.addWidget(lbl_algo)
+
+        self.cmb_disc_algo = QComboBox()
+        self.cmb_disc_algo.addItem("Alpha Miner (Default)", "alpha")
+        self.cmb_disc_algo.addItem("Inductive Miner", "inductive")
+        self.cmb_disc_algo.currentIndexChanged.connect(self._on_disc_algo_changed)
+        ctrl_row.addWidget(self.cmb_disc_algo)
+
+        lbl_noise = QLabel("Noise threshold:")
+        lbl_noise.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 13px;")
+        ctrl_row.addWidget(lbl_noise)
+
+        self.spn_disc_noise = QDoubleSpinBox()
+        self.spn_disc_noise.setRange(0.0, 1.0)
+        self.spn_disc_noise.setSingleStep(0.05)
+        self.spn_disc_noise.setDecimals(2)
+        self.spn_disc_noise.setValue(0.0)
+        self.spn_disc_noise.setFixedWidth(78)
+        self.spn_disc_noise.setEnabled(False)
+        self.spn_disc_noise.setStyleSheet(
+            f"background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid #CBD5E1; border-radius: 8px; padding: 4px 8px; font-size: 13px;"
+        )
+        ctrl_row.addWidget(self.spn_disc_noise)
+
+        lbl_scope = QLabel("Cakupan:")
+        lbl_scope.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 13px;")
+        ctrl_row.addWidget(lbl_scope)
+
+        self.cmb_disc_scope = QComboBox()
+        self.cmb_disc_scope.addItem("Seluruh log", "all")
+        self.cmb_disc_scope.addItem("Subset case", "subset")
+        self.cmb_disc_scope.currentIndexChanged.connect(self._on_disc_scope_changed)
+        ctrl_row.addWidget(self.cmb_disc_scope)
+
+        self.spn_disc_subset = QSpinBox()
+        self.spn_disc_subset.setRange(10, 100000)
+        self.spn_disc_subset.setSingleStep(50)
+        self.spn_disc_subset.setValue(200)
+        self.spn_disc_subset.setFixedWidth(86)
+        self.spn_disc_subset.setVisible(False)
+        self.spn_disc_subset.setStyleSheet(
+            f"background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid #CBD5E1; border-radius: 8px; padding: 4px 8px; font-size: 13px;"
+        )
+        ctrl_row.addWidget(self.spn_disc_subset)
+
+        ctrl_row.addStretch()
+
+        self.btn_disc_run = QPushButton("Jalankan Discovery")
+        self.btn_disc_run.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_disc_run.setStyleSheet(
+            f"QPushButton {{ background-color: {NAVY}; color: #FFFFFF; border: none; border-radius: 8px; font-size: 13px; font-weight: 700; padding: 7px 14px; }} "
+            f"QPushButton:hover {{ background-color: #16307A; }} "
+            f"QPushButton:disabled {{ background-color: #CBD5E1; color: #FFFFFF; }}"
+        )
+        self.btn_disc_run.clicked.connect(lambda: self._start_discovery_worker("discover"))
+        ctrl_row.addWidget(self.btn_disc_run)
+
+        self.btn_disc_eval = QPushButton("Evaluasi Model")
+        self.btn_disc_eval.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_disc_eval.setEnabled(False)
+        self.btn_disc_eval.clicked.connect(lambda: self._start_discovery_worker("evaluate"))
+        ctrl_row.addWidget(self.btn_disc_eval)
+
+        self.btn_disc_both = QPushButton("Discovery dan Evaluasi")
+        self.btn_disc_both.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_disc_both.clicked.connect(lambda: self._start_discovery_worker("both"))
+        ctrl_row.addWidget(self.btn_disc_both)
+        layout.addLayout(ctrl_row)
+
+        # 2. Status & metadata row
+        status_row = QHBoxLayout()
+        status_row.setSpacing(12)
+        self.badge_disc_status = BadgeStatus("Siap", "idle")
+        status_row.addWidget(self.badge_disc_status)
+
+        self.pbar_disc = QProgressBar()
+        self.pbar_disc.setFixedHeight(8)
+        self.pbar_disc.setFixedWidth(180)
+        self.pbar_disc.setTextVisible(False)
+        self.pbar_disc.setRange(0, 100)
+        self.pbar_disc.setValue(0)
+        self.pbar_disc.setStyleSheet(
+            f"QProgressBar {{ background-color: {BORDER}; border: none; border-radius: 4px; }} "
+            f"QProgressBar::chunk {{ background-color: {NAVY}; border-radius: 4px; }}"
+        )
+        status_row.addWidget(self.pbar_disc)
+
+        self.lbl_disc_meta = QLabel("Muat berkas XES di tab Data lalu jalankan process discovery.")
+        self.lbl_disc_meta.setWordWrap(True)
+        self.lbl_disc_meta.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 12px;")
+        status_row.addWidget(self.lbl_disc_meta, stretch=1)
+        layout.addLayout(status_row)
+
+        # Error box (hidden unless failure)
+        self.box_disc_error = QFrame()
+        self.box_disc_error.setObjectName("BoxDiscError")
+        self.box_disc_error.setStyleSheet(
+            f"QFrame#BoxDiscError {{ background-color: {RED_BG}; border: 1px solid {RED_BORDER}; border-radius: 8px; padding: 10px 12px; }}"
+        )
+        derr_l = QVBoxLayout(self.box_disc_error)
+        derr_l.setContentsMargins(0, 0, 0, 0)
+        self.lbl_disc_err = QLabel("")
+        self.lbl_disc_err.setWordWrap(True)
+        self.lbl_disc_err.setStyleSheet(f"background: transparent; border: none; color: {RED}; font-size: 12px; font-weight: 600;")
+        derr_l.addWidget(self.lbl_disc_err)
+        self.box_disc_error.setVisible(False)
+        layout.addWidget(self.box_disc_error)
+
+        # 3. Main vertical splitter: Top Petri Net Canvas, Bottom Soundness & Metrics
+        splitter = QSplitter(Qt.Vertical)
+        splitter.setHandleWidth(6)
+
+        # --- Top Pane: Petri Net Canvas + Toolbar ---
+        top_pane = QWidget()
+        tp_layout = QVBoxLayout(top_pane)
+        tp_layout.setContentsMargins(0, 0, 0, 4)
+        tp_layout.setSpacing(8)
+
+        tb_row = QHBoxLayout()
+        tb_row.setSpacing(8)
+
+        self.btn_pn_zoom_out = QPushButton("Zoom -")
+        self.btn_pn_zoom_in = QPushButton("Zoom +")
+        self.btn_pn_fit = QPushButton("Fit")
+        self.btn_pn_reset = QPushButton("100%")
+        for b in (self.btn_pn_zoom_out, self.btn_pn_zoom_in, self.btn_pn_fit, self.btn_pn_reset):
+            b.setFixedHeight(28)
+            b.setCursor(QCursor(Qt.PointingHandCursor))
+            tb_row.addWidget(b)
+
+        self.lbl_disc_zoom = QLabel("100%")
+        self.lbl_disc_zoom.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 12px; font-weight: 600; min-width: 44px;")
+        tb_row.addWidget(self.lbl_disc_zoom)
+
+        self.lbl_disc_markings = QLabel("IM: — , FM: —")
+        self.lbl_disc_markings.setStyleSheet(f"background: transparent; border: none; color: {TEXT_PRIMARY}; font-size: 12px;")
+        tb_row.addWidget(self.lbl_disc_markings, stretch=1)
+
+        leg_lbl = QLabel("Legenda: Hijau = Initial, Biru tua = Final, Kotak = Aktivitas, Gelap = Tau")
+        leg_lbl.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 12px;")
+        tb_row.addWidget(leg_lbl)
+
+        self.btn_disc_export_png = QPushButton("Ekspor PNG")
+        self.btn_disc_export_png.setFixedHeight(28)
+        self.btn_disc_export_png.setEnabled(False)
+        self.btn_disc_export_png.clicked.connect(self._on_export_petri_png)
+        tb_row.addWidget(self.btn_disc_export_png)
+
+        self.btn_disc_export_svg = QPushButton("Ekspor SVG")
+        self.btn_disc_export_svg.setFixedHeight(28)
+        self.btn_disc_export_svg.setEnabled(False)
+        self.btn_disc_export_svg.clicked.connect(self._on_export_petri_svg)
+        tb_row.addWidget(self.btn_disc_export_svg)
+        tp_layout.addLayout(tb_row)
+
+        self.petri_view = PetriNetGraphicsView()
+        self.petri_view.zoom_changed.connect(lambda pct: self.lbl_disc_zoom.setText(f"{pct}%"))
+        self.btn_pn_zoom_in.clicked.connect(self.petri_view.zoom_in)
+        self.btn_pn_zoom_out.clicked.connect(self.petri_view.zoom_out)
+        self.btn_pn_fit.clicked.connect(self.petri_view.fit_to_view)
+        self.btn_pn_reset.clicked.connect(self.petri_view.reset_zoom)
+        tp_layout.addWidget(self.petri_view, stretch=1)
+
+        splitter.addWidget(top_pane)
+
+        # --- Bottom Pane: Soundness + 4 Quality Metrics + Diagnostics/Interpretation ---
+        bot_pane = QWidget()
+        bp_layout = QVBoxLayout(bot_pane)
+        bp_layout.setContentsMargins(0, 8, 0, 0)
+        bp_layout.setSpacing(10)
+
+        m_cards_row = QHBoxLayout()
+        m_cards_row.setSpacing(12)
+        self.card_disc_soundness = KartuAngka(value="—", label="Correctness (Soundness)", height=88)
+        self.card_disc_fitness = KartuAngka(value="—", label="Fitness (log_fitness)", height=88)
+        self.card_disc_precision = KartuAngka(value="—", label="Precision (TBR)", height=88)
+        self.card_disc_generalization = KartuAngka(value="—", label="Generalization (TBR)", height=88)
+        self.card_disc_simplicity = KartuAngka(value="—", label="Simplicity", height=88)
+
+        for card in (
+            self.card_disc_soundness,
+            self.card_disc_fitness,
+            self.card_disc_precision,
+            self.card_disc_generalization,
+            self.card_disc_simplicity,
+        ):
+            card.setCursor(QCursor(Qt.ArrowCursor))
+            m_cards_row.addWidget(card)
+        bp_layout.addLayout(m_cards_row)
+
+        diag_hdr = QHBoxLayout()
+        lbl_diag_title = QLabel("Diagnostik Soundness dan Interpretasi Kualitas Model")
+        lbl_diag_title.setStyleSheet(f"background: transparent; border: none; color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 700;")
+        diag_hdr.addWidget(lbl_diag_title)
+        diag_hdr.addStretch()
+
+        self.btn_disc_export_csv = QPushButton("Ekspor Metrik CSV")
+        self.btn_disc_export_csv.setFixedHeight(28)
+        self.btn_disc_export_csv.setEnabled(False)
+        self.btn_disc_export_csv.clicked.connect(self._on_export_discovery_csv)
+        diag_hdr.addWidget(self.btn_disc_export_csv)
+        bp_layout.addLayout(diag_hdr)
+
+        self.txt_disc_diag = QTextBrowser()
+        self.txt_disc_diag.setMinimumHeight(110)
+        self.txt_disc_diag.setStyleSheet(
+            f"QTextBrowser {{ background-color: {BG_CARD}; color: {TEXT_PRIMARY}; "
+            f"border: 1px solid {BORDER}; border-radius: 10px; padding: 10px; font-size: 13px; }}"
+        )
+        self.txt_disc_diag.setPlainText("Belum ada evaluasi model. Jalankan Discovery lalu Evaluasi Model untuk menampilkan soundness serta metrik fitness, precision, generalization, dan simplicity.")
+        bp_layout.addWidget(self.txt_disc_diag, stretch=1)
+
+        splitter.addWidget(bot_pane)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        layout.addWidget(splitter, stretch=1)
+
+        return widget
+
+    def _on_disc_algo_changed(self) -> None:
+        is_im = self.cmb_disc_algo.currentData() == "inductive"
+        self.spn_disc_noise.setEnabled(is_im)
+
+    def _on_disc_scope_changed(self) -> None:
+        is_sub = self.cmb_disc_scope.currentData() == "subset"
+        self.spn_disc_subset.setVisible(is_sub)
+        self.spn_disc_subset.setEnabled(is_sub)
+
+    def _reset_discovery_state(self, message: str = "Muat berkas XES di tab Data lalu jalankan process discovery.") -> None:
+        self.discovery_result = None
+        self.badge_disc_status.set_status("idle", "Siap")
+        self.pbar_disc.setValue(0)
+        self.lbl_disc_meta.setText(message)
+        self.box_disc_error.setVisible(False)
+        self.lbl_disc_markings.setText("IM: — , FM: —")
+        self.petri_view.clear_canvas("Jalankan process discovery untuk menampilkan model Petri net.")
+        self.btn_disc_eval.setEnabled(False)
+        self.btn_disc_export_png.setEnabled(False)
+        self.btn_disc_export_svg.setEnabled(False)
+        self.btn_disc_export_csv.setEnabled(False)
+        self._reset_discovery_metric_cards()
+        self.txt_disc_diag.setPlainText(
+            "Belum ada evaluasi model. Jalankan Discovery lalu Evaluasi Model untuk menampilkan soundness serta metrik fitness, precision, generalization, dan simplicity."
+        )
+
+    def _reset_discovery_metric_cards(self) -> None:
+        self.card_disc_soundness.set_content("—", label="Correctness (Soundness)")
+        self.card_disc_soundness.lbl_val.setStyleSheet(
+            f"background: transparent; border: none; color: {TEXT_PRIMARY}; font-size: 24px; font-weight: 700;"
+        )
+        self.card_disc_fitness.set_content("—", label="Fitness (log_fitness)")
+        self.card_disc_precision.set_content("—", label="Precision (TBR)")
+        self.card_disc_generalization.set_content("—", label="Generalization (TBR)")
+        self.card_disc_simplicity.set_content("—", label="Simplicity")
+
+    def _set_discovery_controls_enabled(self, enabled: bool) -> None:
+        self.btn_disc_run.setEnabled(enabled)
+        self.btn_disc_both.setEnabled(enabled)
+        self.cmb_disc_algo.setEnabled(enabled)
+        self.cmb_disc_scope.setEnabled(enabled)
+        self.spn_disc_noise.setEnabled(enabled and self.cmb_disc_algo.currentData() == "inductive")
+        self.spn_disc_subset.setEnabled(enabled and self.cmb_disc_scope.currentData() == "subset")
+        if enabled:
+            has_model = self.discovery_result is not None and self.discovery_result.net is not None
+            self.btn_disc_eval.setEnabled(has_model)
+            self.btn_disc_export_png.setEnabled(self.petri_view.has_model())
+            self.btn_disc_export_svg.setEnabled(self.petri_view.has_model())
+            self.btn_disc_export_csv.setEnabled(has_model)
+        else:
+            self.btn_disc_eval.setEnabled(False)
+            self.btn_disc_export_png.setEnabled(False)
+            self.btn_disc_export_svg.setEnabled(False)
+            self.btn_disc_export_csv.setEnabled(False)
+
+    def _start_discovery_worker(self, mode: str) -> None:
+        if not self.bundle:
+            QMessageBox.warning(self, "Belum Ada Event Log", "Silakan muat berkas XES di tab Data terlebih dahulu.")
+            return
+        if self.discovery_worker is not None and self.discovery_worker.isRunning():
+            return
+
+        if mode in ("discover", "both"):
+            # Prevent stale results from appearing if the new run fails
+            self.discovery_result = None
+            self.petri_view.clear_canvas("Memproses process discovery...")
+            self.lbl_disc_markings.setText("IM: — , FM: —")
+            self._reset_discovery_metric_cards()
+            self.txt_disc_diag.setPlainText("Sedang memproses model proses...")
+        elif mode == "evaluate":
+            if self.discovery_result is None:
+                QMessageBox.warning(self, "Belum Ada Model", "Jalankan process discovery terlebih dahulu.")
+                return
+            self._reset_discovery_metric_cards()
+            self.txt_disc_diag.setPlainText("Sedang mengevaluasi soundness dan kualitas model...")
+
+        algo = str(self.cmb_disc_algo.currentData() or "alpha")
+        noise = float(self.spn_disc_noise.value())
+        max_cases = int(self.spn_disc_subset.value()) if self.cmb_disc_scope.currentData() == "subset" else None
+
+        self.box_disc_error.setVisible(False)
+        self.badge_disc_status.set_status("busy", "Memproses...")
+        self.pbar_disc.setValue(5)
+        self.lbl_disc_meta.setText("Memulai eksekusi PM4Py...")
+        self._set_discovery_controls_enabled(False)
+
+        self.discovery_worker = DiscoveryWorker(
+            mode=mode,
+            context=self.bundle.context,
+            algorithm=algo,
+            noise_threshold=noise,
+            max_cases=max_cases,
+            existing_result=self.discovery_result,
+        )
+        self.discovery_worker.progress_changed.connect(self._on_discovery_progress)
+        self.discovery_worker.finished_discovery.connect(self._on_discovery_finished)
+        self.discovery_worker.failed_error.connect(self._on_discovery_failed)
+        self.discovery_worker.start()
+
+    def _on_discovery_progress(self, pct: int, msg: str) -> None:
+        self.pbar_disc.setValue(pct)
+        self.lbl_disc_meta.setText(msg)
+
+    def _on_discovery_failed(self, err_msg: str) -> None:
+        self.discovery_result = None
+        self.petri_view.clear_canvas("Proses discovery atau evaluasi gagal.")
+        self.lbl_disc_markings.setText("IM: — , FM: —")
+        self._reset_discovery_metric_cards()
+        self.badge_disc_status.set_status("failed", "✕ Gagal")
+        self.pbar_disc.setValue(0)
+        self.lbl_disc_meta.setText("Eksekusi gagal. Lihat rincian kesalahan di bawah.")
+        self.lbl_disc_err.setText(err_msg)
+        self.box_disc_error.setVisible(True)
+        self.txt_disc_diag.setPlainText(f"Gagal memproses model:\n{err_msg}")
+        self._set_discovery_controls_enabled(True)
+        QMessageBox.critical(self, "Kesalahan Process Discovery", err_msg.splitlines()[0])
+
+    def _on_discovery_finished(self, result: DiscoveryRunResult) -> None:
+        self.discovery_result = result
+        self.box_disc_error.setVisible(False)
+        self.badge_disc_status.set_status("valid", "✓ Selesai")
+        self.pbar_disc.setValue(100)
+
+        # Render Petri net if model is not yet rendered or a fresh run completed
+        self.petri_view.render_petri_net(result.net, result.initial_marking, result.final_marking)
+        self.lbl_disc_markings.setText(
+            f"IM: {result.initial_marking_text} , FM: {result.final_marking_text}"
+        )
+
+        self._render_discovery_result()
+        self._set_discovery_controls_enabled(True)
+
+        if result.algorithm_key == "alpha":
+            self.seen_alpha = True
+        elif result.algorithm_key == "inductive":
+            self.seen_inductive = True
+        if result.evaluation_time_seconds is not None:
+            self.seen_disc_eval = True
+        self._sync_checklist_drawer()
+
+    def _render_discovery_result(self) -> None:
+        res = self.discovery_result
+        if res is None:
+            return
+        p = 4 if self.f02_precision == 4 else 4
+
+        param_txt = (
+            "default"
+            if res.algorithm_key == "alpha"
+            else f"noise_threshold={res.parameters.get('noise_threshold', 0.0):.2f}"
+        )
+        eval_t_txt = (
+            f", evaluasi {fmt_num(res.evaluation_time_seconds, 2)} dtk"
+            if res.evaluation_time_seconds is not None
+            else ""
+        )
+        self.lbl_disc_meta.setText(
+            f"{res.algorithm_name} ({param_txt}), {res.subset_label}, "
+            f"{fmt_int(res.evaluated_events)} event, {fmt_int(res.evaluated_activities)} aktivitas, "
+            f"PM4Py {res.pm4py_version}, discovery {fmt_num(res.discovery_time_seconds, 3)} dtk{eval_t_txt}, "
+            f"{res.num_places} place, {res.num_transitions} transition ({res.num_silent_transitions} tau), {res.num_arcs} arc."
+        )
+
+        # Update soundness & 4 quality metric cards
+        s = res.soundness
+        self.card_disc_soundness.set_content(s.display_label(), label="Correctness (Soundness)")
+        if s.status == "sound":
+            s_color = GREEN
+        elif s.status == "not_sound":
+            s_color = RED
+        elif s.status == "na":
+            s_color = AMBER_TEXT
+        else:
+            s_color = TEXT_PRIMARY
+        self.card_disc_soundness.lbl_val.setStyleSheet(
+            f"background: transparent; border: none; color: {s_color}; font-size: 24px; font-weight: 700;"
+        )
+
+        self.card_disc_fitness.set_content(res.fitness.display_value(p), label="Fitness (log_fitness)")
+        self.card_disc_precision.set_content(res.precision.display_value(p), label="Precision (TBR)")
+        self.card_disc_generalization.set_content(res.generalization.display_value(p), label="Generalization (TBR)")
+        self.card_disc_simplicity.set_content(res.simplicity.display_value(p), label="Simplicity")
+
+        if res.evaluation_time_seconds is None and s.status == "pending":
+            self.txt_disc_diag.setPlainText(
+                f"Model {res.algorithm_name} selesai ditemukan ({res.num_places} place, {res.num_transitions} transition, {res.num_arcs} arc).\n"
+                f"Klik 'Evaluasi Model' untuk menjalankan pemeriksaan soundness dan empat metrik kualitas PM4Py."
+            )
+        else:
+            diag_block = "\n".join(f"- {d}" for d in s.diagnostics_summary) if s.diagnostics_summary else "-"
+            interp = build_metric_interpretation(res)
+            self.txt_disc_diag.setPlainText(
+                f"Diagnostik Soundness ({s.display_label()}):\n{diag_block}\n\n"
+                f"Ringkasan Interpretasi Metrik:\n{interp}"
+            )
+
+    def _on_export_petri_png(self) -> None:
+        if not self.discovery_result or not self.petri_view.has_model():
+            QMessageBox.warning(self, "Belum Ada Model", "Jalankan process discovery terlebih dahulu.")
+            return
+        base = os.path.splitext(self.discovery_result.source_file_name)[0].replace(" ", "_").lower()
+        default_name = f"petri_net_{base}_{self.discovery_result.algorithm_key}.png"
+        path, _ = QFileDialog.getSaveFileName(self, "Ekspor Gambar Petri Net (PNG)", default_name, "PNG Image (*.png)")
+        if not path:
+            return
+        try:
+            self.petri_view.export_png(path, scale=2.0)
+            self.has_disc_exported = True
+            self._sync_checklist_drawer()
+            QMessageBox.information(self, "Ekspor Berhasil", f"Gambar Petri net disimpan ke:\n{path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Ekspor PNG Gagal", str(exc))
+
+    def _on_export_petri_svg(self) -> None:
+        if not self.discovery_result or not self.petri_view.has_model():
+            QMessageBox.warning(self, "Belum Ada Model", "Jalankan process discovery terlebih dahulu.")
+            return
+        base = os.path.splitext(self.discovery_result.source_file_name)[0].replace(" ", "_").lower()
+        default_name = f"petri_net_{base}_{self.discovery_result.algorithm_key}.svg"
+        path, _ = QFileDialog.getSaveFileName(self, "Ekspor Gambar Petri Net (SVG)", default_name, "SVG Vector (*.svg)")
+        if not path:
+            return
+        try:
+            self.petri_view.export_svg(path)
+            self.has_disc_exported = True
+            self._sync_checklist_drawer()
+            QMessageBox.information(self, "Ekspor Berhasil", f"Gambar vektor Petri net disimpan ke:\n{path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Ekspor SVG Gagal", str(exc))
+
+    def _on_export_discovery_csv(self) -> None:
+        if not self.discovery_result:
+            QMessageBox.warning(self, "Belum Ada Model", "Jalankan process discovery terlebih dahulu.")
+            return
+        base = os.path.splitext(self.discovery_result.source_file_name)[0].replace(" ", "_").lower()
+        default_name = f"discovery_metrics_{base}_{self.discovery_result.algorithm_key}.csv"
+        path, _ = QFileDialog.getSaveFileName(self, "Ekspor Metrik Discovery (CSV)", default_name, "CSV Files (*.csv)")
+        if not path:
+            return
+        try:
+            export_discovery_metrics_csv(path, self.discovery_result)
+            self.has_disc_exported = True
+            self._sync_checklist_drawer()
+            QMessageBox.information(self, "Ekspor Berhasil", f"Metrik process discovery disimpan ke:\n{path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Ekspor CSV Gagal", str(exc))
+
+    def _sync_checklist_drawer(self) -> None:
+        self.drawer.update_states(
+            has_data=self.bundle is not None,
+            has_analysis=self.bundle is not None,
+            is_bpic17=self.seen_bpic17,
+            is_synthetic=self.seen_synthetic,
+            exported=self.has_exported,
+            is_sepsis=self.seen_sepsis,
+            has_alpha=self.seen_alpha,
+            has_inductive=self.seen_inductive,
+            has_eval=self.seen_disc_eval,
+            disc_exported=self.has_disc_exported,
+        )
+        self.btn_checklist_chip.setText(f"Checklist {self.drawer.get_progress_text()}")
 
     # ------------------------------------------------------------------
     # TAB 2: EXERCISE 11.7 (A–E)
@@ -2912,17 +3558,14 @@ class MainWindow(QMainWindow):
     def _mark_exported(self) -> None:
         self.has_exported = True
         if self.bundle is not None:
-            is_bpic = not ("synthetic" in self.bundle.report.file_name.lower())
-            self.seen_bpic17 = self.seen_bpic17 or is_bpic
-            self.seen_synthetic = self.seen_synthetic or (not is_bpic)
-        self.drawer.update_states(
-            has_data=True,
-            has_analysis=True,
-            is_bpic17=self.seen_bpic17,
-            is_synthetic=self.seen_synthetic,
-            exported=True,
-        )
-        self.btn_checklist_chip.setText(f"Checklist {self.drawer.get_progress_text()}")
+            fname_low = self.bundle.report.file_name.lower()
+            if "synthetic" in fname_low:
+                self.seen_synthetic = True
+            elif "sepsis" in fname_low:
+                self.seen_sepsis = True
+            else:
+                self.seen_bpic17 = True
+        self._sync_checklist_drawer()
 
     def _export_table_csv(self, table_view: QTableView, label: str) -> None:
         if not self.bundle:
@@ -3190,8 +3833,29 @@ class MainWindow(QMainWindow):
         df = self._current_exp_ev_df
         show_detail = self.chk_exp_detail.isChecked()
 
+        has_bpic_detail = ("OfferID" in df.columns) or ("EventID" in df.columns)
+        extra_cols: List[str] = []
         if show_detail:
-            headers = ["Waktu", "Aktivitas", "Resource", "Offer ID", "Event ID"]
+            if has_bpic_detail:
+                extra_cols = ["OfferID", "EventID"]
+                headers = ["Waktu", "Aktivitas", "Resource", "Offer ID", "Event ID"]
+            else:
+                core_skip = {
+                    "case:concept:name",
+                    "concept:name",
+                    "time:timestamp",
+                    "lifecycle:transition",
+                    "org:resource",
+                    "_event_idx",
+                    "_trace_pos",
+                }
+                avail = (
+                    self.bundle.report.detected_event_attributes
+                    if self.bundle and self.bundle.report.detected_event_attributes
+                    else [c for c in df.columns if c not in core_skip and not str(c).startswith("case:")]
+                )
+                extra_cols = [c for c in avail if c in df.columns and c not in core_skip][:3]
+                headers = ["Waktu", "Aktivitas", "Resource"] + extra_cols
         else:
             headers = ["Waktu", "Aktivitas", "Resource"]
 
@@ -3207,13 +3871,18 @@ class MainWindow(QMainWindow):
                 subtexts[(idx_r, 1)] = f"lifecycle: {lc}"
 
             res_raw = rec.get("org:resource", "")
-            res = "—" if pd.isna(res_raw) or not str(res_raw).strip() else str(res_raw).strip()
+            if pd.isna(res_raw) or not str(res_raw).strip():
+                grp_raw = rec.get("org:group", "")
+                res = "—" if pd.isna(grp_raw) or not str(grp_raw).strip() else str(grp_raw).strip()
+            else:
+                res = str(res_raw).strip()
+
             if show_detail:
-                off_raw = rec.get("OfferID", "")
-                off = "—" if pd.isna(off_raw) or not str(off_raw).strip() else str(off_raw).strip()
-                eid_raw = rec.get("EventID", "")
-                eid = "—" if pd.isna(eid_raw) or not str(eid_raw).strip() else str(eid_raw).strip()
-                rows.append([ts_str, act, res, off, eid])
+                extra_vals = []
+                for col_name in extra_cols:
+                    raw_v = rec.get(col_name, "")
+                    extra_vals.append("—" if pd.isna(raw_v) or not str(raw_v).strip() else str(raw_v).strip())
+                rows.append([ts_str, act, res] + extra_vals)
             else:
                 rows.append([ts_str, act, res])
 
@@ -3230,15 +3899,16 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(QHeaderView.Interactive)
         self.table_exp_events.setColumnWidth(0, 145)
         self.table_exp_events.setColumnWidth(1, 240)
-        if show_detail:
+        if show_detail and len(headers) > 3:
             self.table_exp_events.setColumnWidth(2, 110)
-            self.table_exp_events.setColumnWidth(3, 140)
-            hh.setSectionResizeMode(4, QHeaderView.Stretch)
+            for col_i in range(3, len(headers) - 1):
+                self.table_exp_events.setColumnWidth(col_i, 120)
+            hh.setSectionResizeMode(len(headers) - 1, QHeaderView.Stretch)
         else:
             hh.setSectionResizeMode(2, QHeaderView.Stretch)
 
     def _select_case_in_explorer(self, case_id: str) -> None:
-        self._set_active_tab(4)  # Switch to Case Explorer
+        self._set_active_tab(self.body_stack.indexOf(self.tab_explorer))  # Switch to Case Explorer
         self.cmb_exp_group.setCurrentIndex(0)
         self.exp_search.setText(case_id)
         self._display_explorer_case_events(case_id)
@@ -3291,7 +3961,10 @@ class MainWindow(QMainWindow):
         act_browse = menu.addAction("Impor Berkas XES (.xes / .xes.gz)...")
         act_browse.triggered.connect(self.on_browse_xes)
 
-        act_bpic = menu.addAction("Muat Dataset Utama BPIC17 (.xes.gz)")
+        act_sepsis = menu.addAction("Muat Dataset Sepsis Cases (.xes.gz)")
+        act_sepsis.triggered.connect(self.on_load_sepsis)
+
+        act_bpic = menu.addAction("Muat Dataset BPIC17 (.xes.gz)")
         act_bpic.triggered.connect(self.on_load_bpic17)
 
         act_syn = menu.addAction("Muat Log Sintetis Edge Cases (10 Case)")
@@ -3311,6 +3984,27 @@ class MainWindow(QMainWindow):
         )
         if path:
             self.start_analysis(path)
+
+    def on_load_sepsis(self) -> None:
+        proj_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        rel_candidates = (
+            "data/Sepsis Cases - Event Log.xes.gz",
+            "Sepsis Cases - Event Log.xes.gz",
+            "data/Sepsis Cases - Event Log.xes",
+            "Sepsis Cases - Event Log.xes",
+            "data/Sepsis_Cases_-_Event_Log.xes.gz",
+        )
+        for base_dir in (os.getcwd(), proj_root):
+            for rel in rel_candidates:
+                cand = os.path.join(base_dir, rel)
+                if os.path.exists(cand):
+                    self.start_analysis(cand)
+                    return
+        QMessageBox.warning(
+            self,
+            "Berkas Sepsis Tidak Ditemukan",
+            "Letakkan dataset Sepsis Cases - Event Log (.xes.gz atau .xes) di folder data/.",
+        )
 
     def on_load_bpic17(self) -> None:
         proj_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -3351,12 +4045,14 @@ class MainWindow(QMainWindow):
         if self.worker is not None and self.worker.isRunning():
             return
 
+        self._reset_discovery_state("Menunggu pemuatan event log selesai...")
         self.lbl_header_file.setText(os.path.basename(file_path))
         self.badge_status.set_status("busy", "Memuat...")
         self.pbar_load.setValue(5)
         self.lbl_load_time.setText("Membaca XES...")
         self.box_error.setVisible(False)
         self.box_warnings.setVisible(False)
+        self.lbl_detected_attrs.setVisible(False)
         self.btn_ganti_data.setEnabled(False)
         self.btn_ekspor.setEnabled(False)
         self.status_bar.showMessage("Memuat dan menganalisis event log...")
@@ -3372,6 +4068,7 @@ class MainWindow(QMainWindow):
         self.lbl_load_time.setText(msg)
 
     def _on_analysis_failed(self, err_msg: str) -> None:
+        self._reset_discovery_state("Gagal memuat berkas XES.")
         self.btn_ganti_data.setEnabled(True)
         self.btn_ekspor.setEnabled(self.bundle is not None)
         self.badge_status.set_status("failed", "✕ Gagal")
@@ -3423,6 +4120,22 @@ class MainWindow(QMainWindow):
         self.chip_timestamp.set_state(has_ts)
         self.chip_lifecycle.set_state(rep.has_lifecycle)
         self.chip_resource.set_state(rep.has_resource)
+        self.chip_org_group.set_state(rep.has_org_group)
+
+        extra_attrs = rep.detected_event_attributes[:10]
+        if extra_attrs:
+            more = f" (+{len(rep.detected_event_attributes) - 10} lainnya)" if len(rep.detected_event_attributes) > 10 else ""
+            self.lbl_detected_attrs.setText(
+                f"Atribut tambahan terdeteksi ({len(rep.available_columns)} kolom): {', '.join(extra_attrs)}{more}"
+            )
+            self.lbl_detected_attrs.setVisible(True)
+        else:
+            self.lbl_detected_attrs.setVisible(False)
+
+        self._reset_discovery_state(
+            f"Log aktif siap ({rep.file_name}, {fmt_int(rep.total_cases)} case, {fmt_int(rep.total_events)} event). "
+            "Pilih algoritma lalu jalankan Process Discovery."
+        )
 
         # Activity Bars (top 5)
         while self.box_act_bars.count():
@@ -3475,19 +4188,16 @@ class MainWindow(QMainWindow):
         self._on_explorer_group_changed()
 
         # 4. Update Checklist Drawer
-        is_syn = "synthetic" in rep.file_name.lower()
+        fname_low = rep.file_name.lower()
+        is_syn = "synthetic" in fname_low
+        is_sep = "sepsis" in fname_low
         if is_syn:
             self.seen_synthetic = True
+        elif is_sep:
+            self.seen_sepsis = True
         else:
             self.seen_bpic17 = True
-        self.drawer.update_states(
-            has_data=True,
-            has_analysis=True,
-            is_bpic17=self.seen_bpic17,
-            is_synthetic=self.seen_synthetic,
-            exported=self.has_exported,
-        )
-        self.btn_checklist_chip.setText(f"Checklist {self.drawer.get_progress_text()}")
+        self._sync_checklist_drawer()
 
     def _refresh_all_numbers_precision(self) -> None:
         b = self.bundle
@@ -3552,12 +4262,13 @@ class MainWindow(QMainWindow):
 
         choice = dlg.get_selected_option()
         b = self.bundle
+        base_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", os.path.splitext(b.report.file_name)[0]).strip("_").lower() or "event_log"
 
         try:
             if choice == 1:
                 # Ringkasan jawaban CSV
                 path, _ = QFileDialog.getSaveFileName(
-                    self, "Simpan Ringkasan Jawaban CSV", "ringkasan_jawaban_bpic17.csv", "CSV Files (*.csv)"
+                    self, "Simpan Ringkasan Jawaban CSV", f"ringkasan_jawaban_{base_slug}.csv", "CSV Files (*.csv)"
                 )
                 if path:
                     sum_df = build_summary_dataframe(
@@ -3596,7 +4307,7 @@ class MainWindow(QMainWindow):
             elif choice == 3:
                 # HTML Report
                 path, _ = QFileDialog.getSaveFileName(
-                    self, "Simpan Laporan HTML", "laporan_analisis_bpic17.html", "HTML Files (*.html)"
+                    self, "Simpan Laporan HTML", f"laporan_analisis_{base_slug}.html", "HTML Files (*.html)"
                 )
                 if path:
                     sum_df = build_summary_dataframe(

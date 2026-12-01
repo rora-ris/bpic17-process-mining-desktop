@@ -1,6 +1,6 @@
-# Panduan Desain & Implementasi UI — BPIC17 Event Log Analyzer
+# Panduan Desain & Implementasi UI — Process Mining Desktop Analyzer
 
-Dokumen ini menjadi acuan resmi bagi seluruh kontributor saat mengembangkan, memperbarui, atau menambah komponen antarmuka desktop **BPIC17 Event Log Analyzer** (Python, PM4Py, PySide6).
+Dokumen ini menjadi acuan resmi bagi seluruh kontributor saat mengembangkan, memperbarui, atau menambah komponen antarmuka desktop **Process Mining Desktop Analyzer** (Python, PM4Py, PySide6) untuk Tahap 1 (BPIC17 Bab 11) dan Tahap 2 (Process Discovery & Evaluasi Kualitas Model / Exercise 11.10 Sepsis Cases).
 
 ---
 
@@ -81,32 +81,38 @@ Setiap kontributor wajib memastikan 20 pola berikut **tidak muncul** di kode UI:
 
 ---
 
-## 5. Struktur Antarmuka (Header + 5 Tab + Drawer)
+## 5. Struktur Antarmuka (Header + 6 Tab + Drawer)
 
 ### Header (`64 px`, latar `#0B1F5C`)
-* **Kiri:** Judul `BPIC17 Analyzer`, tombol `ⓘ` (membuka `AboutDialog`), dan nama berkas aktif.
-* **Kanan:** Tombol `Checklist X/10` (membuka `ChecklistDrawer` Lampiran A), dropdown `Ganti data ▾` (`Impor Berkas XES...`, `Muat Dataset Utama BPIC17`, `Muat Log Sintetis`, `Jalankan Ulang Semua Analisis`), dan tombol kuning `Ekspor`.
+* **Kiri:** Judul `Process Mining Analyzer`, tombol `ⓘ` (membuka `AboutDialog`), dan nama berkas aktif.
+* **Kanan:** Tombol `Checklist X/10` (membuka `ChecklistDrawer` Tahap 1 & Tahap 2), dropdown `Ganti data ▾` (`Impor Berkas XES...`, `Muat Dataset Sepsis Cases`, `Muat Dataset BPIC17`, `Muat Log Sintetis`, `Jalankan Ulang Semua Analisis`), dan tombol kuning `Ekspor`.
 
-### 5 Tab Utama
-1. **`Data`** (F01 & F02)
+### 6 Tab Utama
+1. **`Data`** (F01, F02 & F08)
    * Baris status (`BadgeStatus` + bar progres bertahap + pesan waktu muat).
    * 5 `KartuAngka`: `Case`, `Event`, `Aktivitas`, `Resource unik`, `Rata-rata durasi`.
-   * 5 `ChipStatus` validasi atribut: `Case ID`, `concept:name`, `timestamp`, `lifecycle`, `resource`.
+   * 6 `ChipStatus` validasi atribut: `Case ID`, `concept:name`, `timestamp`, `lifecycle`, `resource`, `org:group`, serta baris ringkasan atribut tambahan terdeteksi (mis. `Diagnose`, `Age`, `CRP` pada Sepsis).
    * Kolom kiri: `Aktivitas terbanyak` (top 5 + tautan `Lihat semua ... aktivitas`) dan **`Distribusi lifecycle`** (`complete`, `schedule`, `start`, dll.).
    * Kolom kanan: `Durasi case` (toggle `Hari`/`Jam`/`Detik`, 5 baris label-nilai `Minimum`, `Median`, `Maksimum`, `Simpangan baku`, `Rentang waktu`, dropdown `Ketelitian`, **`HistogramDurasiWidget`** dengan garis batas merah di hari ke-45 + angka Fast/Slow, dan tautan `Daftar case dan durasi`).
-2. **`Exercise 11.7`** (F03)
+2. **`Process Discovery`** (Tahap 2: F09, F10, F11, F12)
+   * Bar kontrol: pemilih `Algoritma` (`Alpha Miner (Default)` / `Inductive Miner`), `Noise threshold` (`0.00–1.00`), `Cakupan` (`Seluruh log` / `Subset case`), dan tombol `Jalankan Discovery`, `Evaluasi Model`, `Discovery dan Evaluasi`.
+   * Baris status (`BadgeStatus`, progress bar, metadata versi PM4Py, waktu discovery terpisah dari impor/render, jumlah place/transition/silent/arc) + banner error jika gagal (mengosongkan hasil lama agar data basi tidak pernah tampil).
+   * Splitter vertikal:
+     * **Atas (F10 — Visualisasi Petri Net):** Toolbar `Zoom -`, `Zoom +`, `Fit`, `100%`, info `IM` & `FM`, legenda, `Ekspor PNG`, `Ekspor SVG`, dan kanvas interaktif `PetriNetGraphicsView` (`QGraphicsView`).
+     * **Bawah (F11 & F12 — Soundness & Kualitas Model):** 5 `KartuAngka` (`Correctness (Soundness)`, `Fitness (log_fitness)`, `Precision (TBR)`, `Generalization (TBR)`, `Simplicity`), panel diagnostik & interpretasi metrik, serta tombol `Ekspor Metrik CSV`.
+3. **`Exercise 11.7`** (F03)
    * 5 `KartuAngka` sejajar (`11.7 A` s/d `11.7 E`) dengan rata-rata durasi pada kartu C, D, dan E.
    * Baris catatan irisan C & D (`"X case masuk C dan D (...)"`) dan perbedaan 11.7 E vs *contains* `O_Cancelled`.
    * Tabel daftar *case* + `StripAlur` bukti trace + tombol aksi (`Buka di Case Explorer`, `Ekspor CSV soal ini`, `Jalankan ulang`).
-3. **`Exercise 11.15 & 11.18`** (F04 & F05)
+4. **`Exercise 11.15 & 11.18`** (F04 & F05)
    * 2 `KartuAngka` (`11.15 Fraud 2x` & `11.18 Resource sama`) berdampingan dengan **`Corong1115Widget`** (`Seluruh case` → `11.15` → `11.18`).
    * Checkbox **`Tampilkan case yang tidak lolos`** untuk membuktikan filter *complete-only* (11.15) dan *same-resource* (11.18).
    * Tabel bukti + `StripAlur` yang menampilkan **aktivitas, lifecycle, resource, dan tanggal** di setiap chip bukti.
-4. **`Exercise 11.22`** (F06)
+5. **`Exercise 11.22`** (F06)
    * Angka jawaban besar, persentase, badge denominator, aturan filter *eventually follows* (`i < j`), tabel pasangan posisi, `StripAlur`, dan keterangan terpisah **Analisis tambahan (Level OfferID)**.
-5. **`Case Explorer`** (F07)
+6. **`Case Explorer`** (F07)
    * Panel kiri (`430 px`): kotak `Cari Case ID...` (*debounce* `180 ms`), dropdown filter grup soal, tombol `Reset`, dan tabel 3 kolom (`Case ID`, `Event`, `Lolos di`).
-   * Panel kanan: ringkasan *case*, tabel event (`Waktu`, `Aktivitas` dengan sub-teks `lifecycle: ...` via `ActivityLifecycleDelegate`, `Resource`, serta checkbox opsional `Offer ID, Event ID`).
+   * Panel kanan: ringkasan *case*, tabel event (`Waktu`, `Aktivitas` dengan sub-teks `lifecycle: ...` via `ActivityLifecycleDelegate`, `Resource`/`org:group`, serta checkbox detail atribut tambahan dinamis per dataset).
 
 ---
 
