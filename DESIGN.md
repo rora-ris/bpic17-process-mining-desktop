@@ -66,7 +66,7 @@ Setiap kontributor wajib memastikan 20 pola berikut **tidak muncul** di kode UI:
 6. **Ikon kilau/dekoratif & emoji (`✦`, `✨`, `★`, `⚡`, `📋`):** Gunakan teks polos (`"Checklist 8/10"`) atau ikon fungsional sederhana (`✓`, `✕`, `ⓘ`).
 7. **Membungkus semua blok dengan kartu:** **Hanya `KartuAngka` dan `QDialog` yang berbentuk kartu.** Blok lain (`Aktivitas terbanyak`, `Durasi case`, `StripAlur`, panel `Case Explorer`) duduk langsung di canvas `#F5F7FB`, dipisah ruang kosong `24 px` dan garis `1 px` `#E2E8F0`.
 8. **Kata pemasaran/buzzword:** Dilarang memakai kata `quiet`, `real`, `seamless`, `effortless`, `powerful`, `elevate`, `unlock`, `supercharge`, `magic`, `smart`, `insight` pada teks UI.
-9. **Seksi bernomor & kode `F01–F07` di UI:** Nama tab polos (`Data`, `Exercise 11.7`, `Exercise 11.15 & 11.18`, `Exercise 11.22`, `Case Explorer`); daftar Checklist tanpa nomor urut `1.`–`10.`. Kode soal PDF (`11.7 A`, `11.15`, dst.) dipertahankan demi keterlacakan.
+9. **Seksi bernomor & kode `F01–F07` di UI:** Nama tab polos berpola Fluxicon Disco + Process Discovery (`Data`, `Map`, `Statistics`, `Cases`, `Discovery`); daftar Checklist tanpa nomor urut `1.`–`10.`. Kode soal Bab 11 (`11.7 A`, `11.15`, `11.18`, `11.22`) dipertahankan di `Statistics -> Filter & Kueri` demi keterlacakan.
 10. **Titik berdenyut / animasi status (`QTimer` untuk status):** Gunakan `BadgeStatus` statis (`✓ Valid`, `Memuat...`, `✕ Gagal`). Satu-satunya animasi adalah bar progres saat memuat file XES.
 11. **Glow, blur, gradien, atau bayangan besar:** Dilarang memakai `QGraphicsBlurEffect`, `QGraphicsDropShadowEffect`, `qlineargradient`, atau `qradialgradient`.
 12. **Font serif:** Dilarang memakai `Instrument Serif`, `Georgia`, atau `Times` pada judul/angka.
@@ -81,38 +81,33 @@ Setiap kontributor wajib memastikan 20 pola berikut **tidak muncul** di kode UI:
 
 ---
 
-## 5. Struktur Antarmuka (Header + 6 Tab + Drawer)
+## 5. Struktur Antarmuka (Header + 5 Tab Disco & Discovery + Drawer)
 
 ### Header (`64 px`, latar `#0B1F5C`)
 * **Kiri:** Judul `Process Mining Analyzer`, tombol `ⓘ` (membuka `AboutDialog`), dan nama berkas aktif.
 * **Kanan:** Tombol `Checklist X/10` (membuka `ChecklistDrawer` Tahap 1 & Tahap 2), dropdown `Ganti data ▾` (`Impor Berkas XES...`, `Muat Dataset Sepsis Cases`, `Muat Dataset BPIC17`, `Muat Log Sintetis`, `Jalankan Ulang Semua Analisis`), dan tombol kuning `Ekspor`.
 
-### 6 Tab Utama
-1. **`Data`** (F01, F02 & F08)
+### 5 Tab Utama (Arsitektur Fluxicon Disco + Process Discovery)
+1. **`Data`** (F01, F02 & F08 — dipertahankan sebagai ringkasan data)
    * Baris status (`BadgeStatus` + bar progres bertahap + pesan waktu muat).
    * 5 `KartuAngka`: `Case`, `Event`, `Aktivitas`, `Resource unik`, `Rata-rata durasi`.
    * 6 `ChipStatus` validasi atribut: `Case ID`, `concept:name`, `timestamp`, `lifecycle`, `resource`, `org:group`, serta baris ringkasan atribut tambahan terdeteksi (mis. `Diagnose`, `Age`, `CRP` pada Sepsis).
    * Kolom kiri: `Aktivitas terbanyak` (top 5 + tautan `Lihat semua ... aktivitas`) dan **`Distribusi lifecycle`** (`complete`, `schedule`, `start`, dll.).
    * Kolom kanan: `Durasi case` (toggle `Hari`/`Jam`/`Detik`, 5 baris label-nilai `Minimum`, `Median`, `Maksimum`, `Simpangan baku`, `Rentang waktu`, dropdown `Ketelitian`, **`HistogramDurasiWidget`** dengan garis batas merah di hari ke-45 + angka Fast/Slow, dan tautan `Daftar case dan durasi`).
-2. **`Process Discovery`** (Tahap 2: F09, F10, F11, F12)
-   * Bar kontrol: pemilih `Algoritma` (`Alpha Miner (Default)` / `Inductive Miner`), `Noise threshold` (`0.00–1.00`), `Cakupan` (`Seluruh log` / `Subset case`), dan tombol `Jalankan Discovery`, `Evaluasi Model`, `Discovery dan Evaluasi`.
-   * Baris status (`BadgeStatus`, progress bar, metadata versi PM4Py, waktu discovery terpisah dari impor/render, jumlah place/transition/silent/arc) + banner error jika gagal (mengosongkan hasil lama agar data basi tidak pernah tampil).
-   * Splitter vertikal:
-     * **Atas (F10 — Visualisasi Petri Net):** Toolbar `Zoom -`, `Zoom +`, `Fit`, `100%`, info `IM` & `FM`, legenda, `Ekspor PNG`, `Ekspor SVG`, dan kanvas interaktif `PetriNetGraphicsView` (`QGraphicsView`).
-     * **Bawah (F11 & F12 — Soundness & Kualitas Model):** 5 `KartuAngka` (`Correctness (Soundness)`, `Fitness (log_fitness)`, `Precision (TBR)`, `Generalization (TBR)`, `Simplicity`), panel diagnostik & interpretasi metrik, serta tombol `Ekspor Metrik CSV`.
-3. **`Exercise 11.7`** (F03)
-   * 5 `KartuAngka` sejajar (`11.7 A` s/d `11.7 E`) dengan rata-rata durasi pada kartu C, D, dan E.
-   * Baris catatan irisan C & D (`"X case masuk C dan D (...)"`) dan perbedaan 11.7 E vs *contains* `O_Cancelled`.
-   * Tabel daftar *case* + `StripAlur` bukti trace + tombol aksi (`Buka di Case Explorer`, `Ekspor CSV soal ini`, `Jalankan ulang`).
-4. **`Exercise 11.15 & 11.18`** (F04 & F05)
-   * 2 `KartuAngka` (`11.15 Fraud 2x` & `11.18 Resource sama`) berdampingan dengan **`Corong1115Widget`** (`Seluruh case` → `11.15` → `11.18`).
-   * Checkbox **`Tampilkan case yang tidak lolos`** untuk membuktikan filter *complete-only* (11.15) dan *same-resource* (11.18).
-   * Tabel bukti + `StripAlur` yang menampilkan **aktivitas, lifecycle, resource, dan tanggal** di setiap chip bukti.
-5. **`Exercise 11.22`** (F06)
-   * Angka jawaban besar, persentase, badge denominator, aturan filter *eventually follows* (`i < j`), tabel pasangan posisi, `StripAlur`, dan keterangan terpisah **Analisis tambahan (Level OfferID)**.
-6. **`Case Explorer`** (F07)
-   * Panel kiri (`430 px`): kotak `Cari Case ID...` (*debounce* `180 ms`), dropdown filter grup soal, tombol `Reset`, dan tabel 3 kolom (`Case ID`, `Event`, `Lolos di`).
-   * Panel kanan: ringkasan *case*, tabel event (`Waktu`, `Aktivitas` dengan sub-teks `lifecycle: ...` via `ActivityLifecycleDelegate`, `Resource`/`org:group`, serta checkbox detail atribut tambahan dinamis per dataset).
+2. **`Map`** (Directly-Follows Graph + Process Animation)
+   * Kanvas graf interaktif `DfgGraphicsView` (`zoom`, *click-to-filter* aktivitas ke Filter & Kueri, lengkungan tepi berarah, node Start/End).
+   * Panel kanan *Detail*: 2 slider vertikal Disco (`Aktivitas %`, `Jalur %`), switcher metrik `Frekuensi` vs `Performa` + 4 mode (`Absolut`, `Case`, `Mean durasi`, `Median durasi`), opsi metrik sekunder, serta kontrol `Animasi Proses` (*Play/Pause*, kecepatan, dan scrubber waktu log).
+3. **`Statistics`** (4 Tampilan: `Ringkasan`, `Aktivitas`, `Resource`, `Filter & Kueri`)
+   * **`Ringkasan`:** 6 jenis grafik (`Event per waktu`, `Case aktif per waktu`, `Varian case`, `Event per case`, `Durasi case`, `Mean durasi aktivitas`) via `StatsChartWidget`, KPI ringkas di kanan, dan tabel bawah switchable `Case` | `Varian` dengan *inline proportional bar* (`InlineBarDelegate`).
+   * **`Aktivitas` & `Resource`:** Tabel detail metrik per aktivitas dan per resource (frekuensi, persentase, median/mean/rentang waktu) dengan *inline bar*.
+   * **`Filter & Kueri`:** Preset Bab 11 lengkap (`11.7 A` s/d `11.7 E`, `11.15`, `11.18`, `11.22` beserta `Corong1115Widget`, `StripAlur`, toggle `Tampilkan case yang tidak lolos`, dan analisis OfferID) ditambah `+ Filter Kustom` bertumpuk (`Attribute`, `Endpoint`, `Performance / Durasi Case`, `Variant Cakupan`, `Follower / Directly & Eventually`, `Resource Sama`), aksi `Terapkan ke Log Aktif`, dan `Reset ke Log Penuh` via banner filter aktif.
+4. **`Cases`** (Tampilan 3-Panel ala Disco)
+   * Panel kiri: daftar `Variants` (klik varian untuk menyaring daftar case).
+   * Panel tengah: pencarian `Case ID` (*debounce* `180 ms`), dropdown filter soal Bab 11, `Reset`, dan tabel virtual `Case ID`, `Event`, `Lolos di`.
+   * Panel kanan: `CaseTimelineStripWidget`, kartu ringkasan case, dan switcher **`Graph` | `Table`** (kartu alur event berurutan lengkap dengan panah waktu tunggu antar event pada `Graph`, dan tabel terstruktur + `ActivityLifecycleDelegate` + detail atribut tambahan dinamis pada `Table`).
+5. **`Discovery`** (Tahap 2: F09, F10, F11, F12)
+   * Bar kontrol: pemilih `Algoritma` (`Alpha Miner (Default)` / `Inductive Miner`), `Noise threshold` (`0.00–1.00`), `Cakupan` (`Seluruh log` / `Subset case` — menghormati log yang sedang difilter aktif), dan tombol `Jalankan Discovery`, `Evaluasi Model`, `Discovery dan Evaluasi`.
+   * Splitter vertikal: kanvas interaktif `PetriNetGraphicsView` (`Zoom -`, `Zoom +`, `Fit`, `100%`, `Ekspor PNG`, `Ekspor SVG`) di atas, serta 5 `KartuAngka` (`Correctness (Soundness)`, `Fitness (log_fitness)`, `Precision (TBR)`, `Generalization (TBR)`, `Simplicity`) + diagnostik & `Ekspor Metrik CSV` di bawah.
 
 ---
 

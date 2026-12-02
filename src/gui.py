@@ -6,6 +6,7 @@ single visual focus per screen, giant answer numbers, and Lampiran A checklist d
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import threading
@@ -21,7 +22,9 @@ from PySide6.QtCore import (
     QModelIndex,
     QObject,
     QPoint,
+    QPointF,
     QRect,
+    QRectF,
     QSize,
     QSortFilterProxyModel,
     Qt,
@@ -29,7 +32,18 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QAction, QColor, QCursor, QFont, QIcon, QPainter, QPen
+from PySide6.QtGui import (
+    QAction,
+    QBrush,
+    QColor,
+    QCursor,
+    QFont,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -40,6 +54,12 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QGraphicsEllipseItem,
+    QGraphicsPathItem,
+    QGraphicsRectItem,
+    QGraphicsScene,
+    QGraphicsSimpleTextItem,
+    QGraphicsView,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
@@ -53,8 +73,10 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QStatusBar,
     QStyle,
     QStyledItemDelegate,
@@ -67,16 +89,29 @@ from PySide6.QtWidgets import (
 )
 
 from .analyzer import (
+    AnimationTimelineData,
+    DfgResult,
     Exercise117Result,
     Exercise1115Result,
     Exercise1118Result,
     Exercise1122Result,
+    GenericFilterResult,
     OverviewResult,
+    ResourceStatsResult,
+    TimelineStatsResult,
+    VariantsResult,
     analyze_exercise_11_7,
     analyze_exercise_11_15,
     analyze_exercise_11_18,
     analyze_exercise_11_22,
     analyze_overview,
+    build_filtered_context,
+    compute_dfg_animation_tokens,
+    compute_dfg_data,
+    compute_resource_stats,
+    compute_timeline_stats,
+    compute_variants_data,
+    evaluate_custom_filter,
 )
 from .core import (
     EventLogContext,
@@ -1081,6 +1116,704 @@ class Corong1115Widget(QWidget):
             lbl_v.setText(f"{fmt_int(cnt)} ({fmt_num(pct, dec)}%)")
 
 
+def format_wait_duration(seconds: float) -> str:
+    """Formats seconds into a compact Indonesian waiting/transition duration label."""
+    if seconds is None or pd.isna(seconds) or seconds <= 0:
+        return "0 dtk"
+    if seconds < 60:
+        return f"{int(round(seconds))} dtk"
+    if seconds < 3600:
+        mins = int(round(seconds / 60.0))
+        return f"{mins} mnt"
+    if seconds < 86400:
+        hrs = seconds / 3600.0
+        if hrs >= 10:
+            return f"{fmt_num(hrs, 1)} jam"
+        h_int = int(hrs)
+        m_int = int(round((seconds - h_int * 3600) / 60.0))
+        if 0 < m_int < 60:
+            return f"{h_int} jam {m_int} mnt"
+        return f"{fmt_num(hrs, 1)} jam"
+    days = seconds / 86400.0
+    return f"{fmt_num(days, 1)} hari"
+
+
+class BarColumnTableModel(VirtualColumnTableModel):
+    """Virtual columnar table model that exposes normalized [0..1] bar ratios via Qt.UserRole + 1."""
+
+    def __init__(
+        self,
+        headers: List[str],
+        columns: List[Sequence[Any]],
+        ratios_by_col: Optional[Dict[int, Sequence[float]]] = None,
+        formatters: Optional[List[Optional[Callable[[Any], str]]]] = None,
+        tooltips_col0: Optional[Sequence[Any]] = None,
+        bold_col0: bool = True,
+        parent: Optional[QObject] = None,
+    ):
+        super().__init__(
+            headers=headers,
+            columns=columns,
+            formatters=formatters,
+            tooltips_col0=tooltips_col0,
+            bold_col0=bold_col0,
+            parent=parent,
+        )
+        self._ratios_by_col = ratios_by_col or {}
+
+    def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
+        if role == Qt.UserRole + 1 and index.isValid():
+            col_ratios = self._ratios_by_col.get(index.column())
+            if col_ratios is not None and 0 <= index.row() < len(col_ratios):
+                return float(col_ratios[index.row()])
+            return None
+        return super().data(index, role)
+
+
+class InlineBarDelegate(QStyledItemDelegate):
+    """Renders text on the left and a flat proportional #0B1F5C bar on the right inside a table cell."""
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        painter.save()
+        if option.state & QStyle.State_Selected:
+            painter.fillRect(option.rect, QColor(SELECTION_BG))
+            txt_color = QColor(SELECTION_TEXT)
+        else:
+            txt_color = QColor(TEXT_PRIMARY)
+
+        text = str(index.data(Qt.DisplayRole) or "")
+        ratio_val = index.data(Qt.UserRole + 1)
+
+        rect = option.rect.adjusted(10, 4, -10, -4)
+        f = QFont(option.font)
+        f.setPixelSize(13)
+        painter.setFont(f)
+        painter.setPen(txt_color)
+
+        if ratio_val is not None and rect.width() > 90:
+            ratio = max(0.0, min(1.0, float(ratio_val)))
+            text_w = min(92, max(64, int(rect.width() * 0.42)))
+            text_rect = QRect(rect.left(), rect.top(), text_w, rect.height())
+            painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, text)
+
+            bar_left = rect.left() + text_w + 8
+            bar_w = max(rect.right() - bar_left, 16)
+            bar_h = 8
+            bar_y = rect.center().y() - bar_h // 2
+
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(BORDER))
+            painter.drawRoundedRect(bar_left, bar_y, bar_w, bar_h, 4, 4)
+            fill_w = int(round(bar_w * ratio))
+            if fill_w > 0:
+                painter.setBrush(QColor(NAVY))
+                painter.drawRoundedRect(bar_left, bar_y, max(fill_w, 3), bar_h, 4, 4)
+        else:
+            painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, text)
+
+        painter.restore()
+
+
+class StatsChartWidget(QWidget):
+    """Clean light-mode QPainter column/bar chart for Statistics -> Ringkasan."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setMinimumHeight(210)
+        self.setMouseTracking(True)
+        self._title: str = "Event dari waktu ke waktu"
+        self._y_label: str = "Event"
+        self._labels: List[str] = []
+        self._values: List[int] = []
+        self._bar_rects: List[Tuple[QRect, str, int]] = []
+        self._hover_idx: int = -1
+
+    def set_series(self, title: str, y_label: str, labels: List[str], values: List[int]) -> None:
+        self._title = title
+        self._y_label = y_label
+        self._labels = list(labels)
+        self._values = list(values)
+        self._hover_idx = -1
+        self.update()
+
+    def mouseMoveEvent(self, event) -> None:
+        pos = event.position().toPoint()
+        found = -1
+        for idx, (rect, lbl, val) in enumerate(self._bar_rects):
+            hit_rect = rect.adjusted(-2, -20, 2, 6)
+            if hit_rect.contains(pos):
+                found = idx
+                self.setToolTip(f"{lbl}\n{self._y_label}: {fmt_int(val)}")
+                break
+        if found == -1:
+            self.setToolTip("")
+        if found != self._hover_idx:
+            self._hover_idx = found
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+
+        painter.setPen(QPen(QColor(BORDER), 1))
+        painter.setBrush(QColor(BG_CARD))
+        painter.drawRoundedRect(0, 0, w - 1, h - 1, 10, 10)
+
+        self._bar_rects = []
+        if not self._values:
+            painter.setPen(QColor(TEXT_MUTED))
+            painter.drawText(self.rect(), Qt.AlignCenter, "Muat berkas XES untuk melihat grafik statistik.")
+            return
+
+        pad_l, pad_r, pad_t, pad_b = 58, 18, 34, 34
+        plot_w = max(w - pad_l - pad_r, 40)
+        plot_h = max(h - pad_t - pad_b, 40)
+
+        f_title = QFont(painter.font())
+        f_title.setPixelSize(13)
+        f_title.setBold(True)
+        painter.setFont(f_title)
+        painter.setPen(QColor(TEXT_PRIMARY))
+        painter.drawText(pad_l, 20, self._title)
+
+        max_v = max(max(self._values), 1)
+        f_axis = QFont(painter.font())
+        f_axis.setPixelSize(11)
+        f_axis.setBold(False)
+        painter.setFont(f_axis)
+
+        for step in range(5):
+            frac = step / 4.0
+            y = int(pad_t + plot_h - frac * plot_h)
+            painter.setPen(QPen(QColor("#E2E8F0"), 1, Qt.DotLine if step > 0 else Qt.SolidLine))
+            painter.drawLine(pad_l, y, pad_l + plot_w, y)
+            tick_val = int(round(max_v * frac))
+            painter.setPen(QColor(TEXT_MUTED))
+            painter.drawText(QRect(4, y - 9, pad_l - 10, 18), Qt.AlignRight | Qt.AlignVCenter, fmt_int(tick_val))
+
+        n = len(self._values)
+        slot_w = plot_w / max(n, 1)
+        bar_w = max(min(slot_w * 0.74, 34.0), 3.0)
+
+        for i, val in enumerate(self._values):
+            bh = (val / max_v) * plot_h
+            bx = int(pad_l + i * slot_w + (slot_w - bar_w) / 2.0)
+            bw = int(max(bar_w, 2.0))
+            by = int(pad_t + plot_h - bh)
+            rect = QRect(bx, by, bw, max(int(bh), 2 if val > 0 else 0))
+
+            lbl = self._labels[i] if i < len(self._labels) else str(i + 1)
+            self._bar_rects.append((rect, lbl, val))
+
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(BLUE_LINK if i == self._hover_idx else NAVY))
+            if val > 0:
+                painter.drawRoundedRect(rect, 2, 2)
+
+        painter.setPen(QColor(TEXT_MUTED))
+        if self._labels:
+            max_labels = max(2, plot_w // 95)
+            stride = max(1, (n + max_labels - 1) // max_labels)
+            shown = list(range(0, n, stride))
+            if n - 1 not in shown:
+                shown.append(n - 1)
+            for idx in shown:
+                cx = int(pad_l + idx * slot_w + slot_w / 2.0)
+                lbl = self._labels[idx]
+                if len(lbl) > 12:
+                    lbl = lbl[:11] + "…"
+                painter.drawText(QRect(cx - 45, pad_t + plot_h + 6, 90, 20), Qt.AlignCenter, lbl)
+
+
+class _DfgNodeItem(QGraphicsRectItem):
+    """Interactive activity box inside DfgGraphicsView."""
+
+    def __init__(
+        self,
+        activity: str,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        bg_color: QColor,
+        border_color: QColor,
+        text_color: QColor,
+        title_line: str,
+        sub_line: str,
+        on_click_cb: Optional[Callable[[str], None]] = None,
+        is_terminal: bool = False,
+    ):
+        super().__init__(0, 0, w, h)
+        self.activity = activity
+        self._bg_color = bg_color
+        self._border_color = border_color
+        self._text_color = text_color
+        self._on_click_cb = on_click_cb
+        self._is_terminal = is_terminal
+        self.setPos(x, y)
+        self.setPen(QPen(border_color, 1.5))
+        self.setBrush(QBrush(bg_color))
+        self.setCursor(QCursor(Qt.PointingHandCursor))
+        self.setZValue(10)
+
+        t1 = QGraphicsSimpleTextItem(title_line, self)
+        f1 = QFont()
+        f1.setPixelSize(12)
+        f1.setBold(True)
+        t1.setFont(f1)
+        t1.setBrush(QBrush(text_color))
+        r1 = t1.boundingRect()
+        t1.setPos(max((w - r1.width()) / 2.0, 6.0), 7.0 if sub_line else (h - r1.height()) / 2.0)
+
+        if sub_line:
+            t2 = QGraphicsSimpleTextItem(sub_line, self)
+            f2 = QFont()
+            f2.setPixelSize(11)
+            t2.setFont(f2)
+            sub_col = QColor("#E2E8F0") if bg_color == QColor(NAVY) else QColor(TEXT_MUTED)
+            t2.setBrush(QBrush(sub_col))
+            r2 = t2.boundingRect()
+            t2.setPos(max((w - r2.width()) / 2.0, 6.0), 25.0)
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(self.pen())
+        painter.setBrush(self.brush())
+        radius = self.rect().height() / 2.0 if self._is_terminal else 8.0
+        painter.drawRoundedRect(self.rect(), radius, radius)
+
+    def mousePressEvent(self, event) -> None:
+        if self._on_click_cb is not None and not self._is_terminal:
+            self._on_click_cb(self.activity)
+        super().mousePressEvent(event)
+
+
+class DfgGraphicsView(QGraphicsView):
+    """Interactive simple Directly-Follows Graph canvas with Disco Animation support."""
+
+    node_selected = Signal(str)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._scene = QGraphicsScene(self)
+        self.setScene(self._scene)
+        self.setRenderHint(QPainter.Antialiasing)
+        self.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setBackgroundBrush(QBrush(QColor(BG_CANVAS)))
+        self.setStyleSheet(f"QGraphicsView {{ border: none; background-color: {BG_CANVAS}; }}")
+        self._zoom_pct: int = 100
+        self._node_items: Dict[str, _DfgNodeItem] = {}
+        self._edge_paths: Dict[Tuple[str, str], QPainterPath] = {}
+        self._node_centers: Dict[str, QPointF] = {}
+        self._anim_items: List[QGraphicsEllipseItem] = []
+
+    def clear_animation_tokens(self) -> None:
+        for item in self._anim_items:
+            if item.scene() == self._scene:
+                self._scene.removeItem(item)
+        self._anim_items.clear()
+
+    def update_animation_frame(self, segments: Sequence[Any], t_norm: float) -> int:
+        self.clear_animation_tokens()
+        if not segments:
+            return 0
+        active_count = 0
+        max_dots = 45
+        for seg in segments:
+            if active_count >= max_dots:
+                break
+            t0 = seg.t0
+            t1 = max(seg.t1, t0 + 0.015)
+            if t0 <= t_norm <= t1:
+                frac = max(0.0, min(1.0, (t_norm - t0) / max(t1 - t0, 1e-5)))
+                path = self._edge_paths.get((seg.src, seg.dst))
+                if path is not None:
+                    pt = path.pointAtPercent(frac)
+                else:
+                    p_src = self._node_centers.get(seg.src)
+                    p_dst = self._node_centers.get(seg.dst)
+                    if p_src is None or p_dst is None:
+                        continue
+                    pt = QPointF(
+                        p_src.x() + (p_dst.x() - p_src.x()) * frac,
+                        p_src.y() + (p_dst.y() - p_src.y()) * frac,
+                    )
+                dot = QGraphicsEllipseItem(pt.x() - 6.0, pt.y() - 6.0, 12.0, 12.0)
+                dot.setBrush(QBrush(QColor(YELLOW)))
+                dot.setPen(QPen(QColor(NAVY), 2.0))
+                dot.setZValue(30)
+                self._scene.addItem(dot)
+                self._anim_items.append(dot)
+                active_count += 1
+        return active_count
+
+    def set_zoom_pct(self, pct: int) -> None:
+        pct = max(25, min(200, int(pct)))
+        self._zoom_pct = pct
+        scale = pct / 100.0
+        self.resetTransform()
+        self.scale(scale, scale)
+
+    def render_dfg(
+        self,
+        dfg: Optional[DfgResult],
+        act_pct: int,
+        path_pct: int,
+        metric_mode: str = "freq_event",
+        search_query: str = "",
+        precision: int = 2,
+        show_secondary: bool = False,
+    ) -> Tuple[int, int]:
+        self.clear_animation_tokens()
+        self._scene.clear()
+        self._node_items.clear()
+        self._edge_paths.clear()
+        self._node_centers.clear()
+
+        if not dfg or not dfg.nodes:
+            msg = self._scene.addSimpleText("Muat berkas XES untuk melihat peta proses (DFG).")
+            msg.setBrush(QBrush(QColor(TEXT_MUTED)))
+            return 0, 0
+
+        total_nodes = len(dfg.nodes)
+        keep_n = max(1, int(math.ceil(total_nodes * max(act_pct, 1) / 100.0)))
+        vis_nodes = dfg.nodes[:keep_n]
+        vis_set = {n["activity"] for n in vis_nodes}
+        node_info = {n["activity"]: n for n in vis_nodes}
+
+        cand_edges = [
+            e for e in dfg.edges
+            if e["source"] in vis_set and e["target"] in vis_set
+        ]
+        if path_pct <= 0:
+            vis_edges = []
+        else:
+            keep_e = max(1, int(math.ceil(len(cand_edges) * path_pct / 100.0))) if cand_edges else 0
+            vis_edges = cand_edges[:keep_e]
+            connected = {e["source"] for e in vis_edges} | {e["target"] for e in vis_edges}
+            for e in cand_edges:
+                if e["source"] not in connected or e["target"] not in connected:
+                    vis_edges.append(e)
+                    connected.add(e["source"])
+                    connected.add(e["target"])
+
+        adj: Dict[str, List[str]] = {}
+        for e in vis_edges:
+            if e["source"] != e["target"]:
+                adj.setdefault(e["source"], []).append(e["target"])
+
+        start_seeds = sorted(
+            [n["activity"] for n in vis_nodes if n["start_count"] > 0],
+            key=lambda a: (-node_info[a]["start_count"], -node_info[a]["event_count"]),
+        )
+        if not start_seeds and vis_nodes:
+            start_seeds = [vis_nodes[0]["activity"]]
+
+        levels: Dict[str, int] = {}
+        queue: List[Tuple[str, int]] = [(s, 0) for s in start_seeds[:3]]
+        for s in start_seeds[:3]:
+            levels[s] = 0
+        q_idx = 0
+        while q_idx < len(queue):
+            curr, lvl = queue[q_idx]
+            q_idx += 1
+            for nxt in adj.get(curr, []):
+                if nxt not in levels:
+                    levels[nxt] = min(lvl + 1, 14)
+                    queue.append((nxt, levels[nxt]))
+
+        max_assigned = max(levels.values(), default=0)
+        for n in vis_nodes:
+            if n["activity"] not in levels:
+                max_assigned += 1
+                levels[n["activity"]] = min(max_assigned, 14)
+
+        rows_by_lvl: Dict[int, List[str]] = {}
+        for act, lvl in levels.items():
+            rows_by_lvl.setdefault(lvl, []).append(act)
+
+        visual_rows: List[List[str]] = []
+        for lvl in sorted(rows_by_lvl.keys()):
+            acts = sorted(rows_by_lvl[lvl], key=lambda a: (-node_info[a]["event_count"], a))
+            for k in range(0, len(acts), 4):
+                visual_rows.append(acts[k:k + 4])
+
+        node_w, node_h = 200.0, 48.0
+        col_gap, row_gap = 56.0, 74.0
+        positions: Dict[str, QRectF] = {}
+        start_rect = QRectF(-65.0, 20.0, 130.0, 32.0)
+        self._scene.addItem(
+            _DfgNodeItem(
+                "__START__", start_rect.x(), start_rect.y(), start_rect.width(), start_rect.height(),
+                QColor(GREEN_BG), QColor(GREEN_BORDER), QColor(GREEN), "Mulai Log", "", is_terminal=True,
+            )
+        )
+
+        y_cursor = 96.0
+        for row_acts in visual_rows:
+            n_row = len(row_acts)
+            total_w = n_row * node_w + max(n_row - 1, 0) * col_gap
+            x_start = -total_w / 2.0
+            for c_idx, act in enumerate(row_acts):
+                nx = x_start + c_idx * (node_w + col_gap)
+                ny = y_cursor
+                positions[act] = QRectF(nx, ny, node_w, node_h)
+
+                info = node_info[act]
+                ratio = info["event_count"] / max(dfg.max_node_freq, 1)
+                is_match = bool(search_query.strip()) and (search_query.strip().lower() in act.lower())
+
+                if is_match:
+                    bg, bd, tc = QColor(BLUE_LINK), QColor(NAVY), QColor("#FFFFFF")
+                elif ratio >= 0.65:
+                    bg, bd, tc = QColor(NAVY), QColor(NAVY), QColor("#FFFFFF")
+                elif ratio >= 0.25:
+                    bg, bd, tc = QColor(BLUE_BG), QColor(BLUE_BORDER), QColor(TEXT_PRIMARY)
+                else:
+                    bg, bd, tc = QColor(BG_CARD), QColor("#CBD5E1"), QColor(TEXT_PRIMARY)
+
+                disp_act = act if len(act) <= 24 else f"{act[:22]}…"
+                if metric_mode == "freq_case":
+                    sub_lbl = f"{fmt_int(info['case_count'])} case ({fmt_num(info['case_pct'], 1)}%)"
+                else:
+                    sub_lbl = f"{fmt_int(info['event_count'])} ev ({fmt_int(info['case_count'])} case)"
+                if show_secondary and metric_mode in ("perf_mean", "perf_median"):
+                    sub_lbl = f"{fmt_int(info['event_count'])} ev | S:{fmt_int(info['start_count'])} E:{fmt_int(info['end_count'])}"
+                item = _DfgNodeItem(
+                    act, nx, ny, node_w, node_h, bg, bd, tc, disp_act, sub_lbl,
+                    on_click_cb=lambda a: self.node_selected.emit(a),
+                )
+                item.setToolTip(
+                    f"{act}\nEvent: {fmt_int(info['event_count'])}\nCase unik: {fmt_int(info['case_count'])}\n"
+                    f"Mulai di sini: {fmt_int(info['start_count'])} | Akhir di sini: {fmt_int(info['end_count'])}"
+                )
+                self._scene.addItem(item)
+                self._node_items[act] = item
+                self._node_centers[act] = positions[act].center()
+            y_cursor += node_h + row_gap
+
+        end_rect = QRectF(-65.0, y_cursor + 6.0, 130.0, 32.0)
+        self._scene.addItem(
+            _DfgNodeItem(
+                "__END__", end_rect.x(), end_rect.y(), end_rect.width(), end_rect.height(),
+                QColor(BG_SURFACE_MUTED), QColor("#94A3B8"), QColor(TEXT_PRIMARY), "Selesai Log", "", is_terminal=True,
+            )
+        )
+
+        for act in sorted(vis_set, key=lambda a: -node_info[a]["start_count"])[:3]:
+            cnt = node_info[act]["start_count"]
+            if cnt > 0 and act in positions:
+                self._draw_arrow_edge(
+                    QPointF(start_rect.center().x(), start_rect.bottom()),
+                    QPointF(positions[act].center().x(), positions[act].top()),
+                    fmt_int(cnt), QColor(GREEN), 1.4, dashed=True, label_t=0.42,
+                )
+
+        for act in sorted(vis_set, key=lambda a: -node_info[a]["end_count"])[:3]:
+            cnt = node_info[act]["end_count"]
+            if cnt > 0 and act in positions:
+                self._draw_arrow_edge(
+                    QPointF(positions[act].center().x(), positions[act].bottom()),
+                    QPointF(end_rect.center().x(), end_rect.top()),
+                    fmt_int(cnt), QColor(TEXT_MUTED), 1.4, dashed=True, label_t=0.58,
+                )
+
+        for e_idx, e in enumerate(vis_edges):
+            src, dst = e["source"], e["target"]
+            if src not in positions or dst not in positions:
+                continue
+            r_src, r_dst = positions[src], positions[dst]
+
+            if metric_mode in ("perf", "perf_mean"):
+                hrs = float(e["mean_duration_hours"])
+                ratio = hrs / max(dfg.max_edge_hours, 1e-6)
+                lbl = format_wait_duration(hrs * 3600.0)
+                if show_secondary:
+                    lbl = f"{lbl} ({fmt_int(int(e['frequency']))})"
+                edge_col = QColor(RED if ratio >= 0.65 else ("#B45309" if ratio >= 0.30 else NAVY))
+            elif metric_mode == "perf_median":
+                hrs = float(e["median_duration_hours"])
+                ratio = hrs / max(dfg.max_edge_hours, 1e-6)
+                lbl = f"med {format_wait_duration(hrs * 3600.0)}"
+                if show_secondary:
+                    lbl = f"{lbl} ({fmt_int(int(e['frequency']))})"
+                edge_col = QColor(RED if ratio >= 0.65 else ("#B45309" if ratio >= 0.30 else NAVY))
+            elif metric_mode == "freq_case":
+                c_freq = int(e["case_count"])
+                ratio = c_freq / max(dfg.max_edge_freq, 1)
+                lbl = f"{fmt_int(c_freq)} c"
+                if show_secondary:
+                    lbl = f"{lbl} ({format_wait_duration(float(e['mean_duration_hours']) * 3600.0)})"
+                edge_col = QColor(NAVY if ratio >= 0.50 else ("#334155" if ratio >= 0.15 else "#64748B"))
+            else:
+                freq = int(e["frequency"])
+                ratio = freq / max(dfg.max_edge_freq, 1)
+                lbl = fmt_int(freq)
+                if show_secondary:
+                    lbl = f"{lbl} ({format_wait_duration(float(e['mean_duration_hours']) * 3600.0)})"
+                edge_col = QColor(NAVY if ratio >= 0.50 else ("#334155" if ratio >= 0.15 else "#64748B"))
+
+            width = 1.4 + min(ratio, 1.0) * 3.8
+            lbl_t = 0.34 + (e_idx % 4) * 0.11
+            if src == dst:
+                p1, p2 = QPointF(r_src.right(), r_src.center().y() - 10), QPointF(r_src.right(), r_src.center().y() + 10)
+                c1, c2 = QPointF(r_src.right() + 46, r_src.center().y() - 26), QPointF(r_src.right() + 46, r_src.center().y() + 26)
+                path_drawn = self._draw_bezier_edge(p1, c1, c2, p2, lbl, edge_col, width, label_t=0.5, tooltip=f"{src} -> {dst}\n{lbl}")
+            elif r_dst.top() >= r_src.bottom() - 4:
+                offset_x = ((e_idx % 3) - 1) * 12.0
+                p1, p2 = QPointF(r_src.center().x() + offset_x, r_src.bottom()), QPointF(r_dst.center().x() + offset_x, r_dst.top())
+                dy = max(p2.y() - p1.y(), 30.0)
+                c1, c2 = QPointF(p1.x(), p1.y() + dy * 0.45), QPointF(p2.x(), p2.y() - dy * 0.45)
+                path_drawn = self._draw_bezier_edge(p1, c1, c2, p2, lbl, edge_col, width, label_t=lbl_t, tooltip=f"{src} -> {dst}\n{lbl}")
+            else:
+                side = -1.0 if (e_idx % 2 == 0) else 1.0
+                p1 = QPointF(r_src.left() if side < 0 else r_src.right(), r_src.center().y())
+                p2 = QPointF(r_dst.left() if side < 0 else r_dst.right(), r_dst.center().y())
+                bulge = side * (72.0 + (e_idx % 4) * 18.0)
+                c1, c2 = QPointF(p1.x() + bulge, p1.y()), QPointF(p2.x() + bulge, p2.y())
+                path_drawn = self._draw_bezier_edge(p1, c1, c2, p2, lbl, edge_col, width, label_t=lbl_t, tooltip=f"{src} -> {dst} (loop)\n{lbl}")
+            self._edge_paths[(src, dst)] = path_drawn
+
+        bounds = self._scene.itemsBoundingRect().adjusted(-80, -30, 80, 40)
+        self._scene.setSceneRect(bounds)
+        self.centerOn(0.0, 200.0)
+        return len(vis_nodes), len(vis_edges)
+
+    def _draw_arrow_edge(
+        self,
+        p1: QPointF,
+        p2: QPointF,
+        label: str,
+        color: QColor,
+        width: float,
+        dashed: bool = False,
+        label_t: float = 0.5,
+    ) -> None:
+        c1 = QPointF(p1.x(), p1.y() + (p2.y() - p1.y()) * 0.45)
+        c2 = QPointF(p2.x(), p1.y() + (p2.y() - p1.y()) * 0.55)
+        self._draw_bezier_edge(p1, c1, c2, p2, label, color, width, dashed=dashed, label_t=label_t)
+
+    def _draw_bezier_edge(
+        self,
+        p1: QPointF,
+        c1: QPointF,
+        c2: QPointF,
+        p2: QPointF,
+        label: str,
+        color: QColor,
+        width: float,
+        dashed: bool = False,
+        label_t: float = 0.5,
+        tooltip: str = "",
+    ) -> QPainterPath:
+        path = QPainterPath(p1)
+        path.cubicTo(c1, c2, p2)
+        pen = QPen(color, width, Qt.DashLine if dashed else Qt.SolidLine, Qt.RoundCap)
+        edge_item = QGraphicsPathItem(path)
+        edge_item.setPen(pen)
+        edge_item.setZValue(2)
+        if tooltip:
+            edge_item.setToolTip(tooltip)
+        self._scene.addItem(edge_item)
+
+        dx, dy = p2.x() - c2.x(), p2.y() - c2.y()
+        if abs(dx) < 1e-4 and abs(dy) < 1e-4:
+            dx, dy = p2.x() - p1.x(), p2.y() - p1.y()
+        angle = math.atan2(dy, dx)
+        arrow_len = 9.0
+        a1 = QPointF(p2.x() - arrow_len * math.cos(angle - math.pi / 6.0), p2.y() - arrow_len * math.sin(angle - math.pi / 6.0))
+        a2 = QPointF(p2.x() - arrow_len * math.cos(angle + math.pi / 6.0), p2.y() - arrow_len * math.sin(angle + math.pi / 6.0))
+        head_item = self._scene.addPolygon(QPolygonF([p2, a1, a2]), QPen(color, 1), QBrush(color))
+        head_item.setZValue(3)
+
+        if label:
+            pt = path.pointAtPercent(label_t)
+            txt = QGraphicsSimpleTextItem(label)
+            f = QFont()
+            f.setPixelSize(11)
+            f.setBold(True)
+            txt.setFont(f)
+            txt.setBrush(QBrush(color))
+            tb = txt.boundingRect()
+            pill_w, pill_h = tb.width() + 10.0, tb.height() + 4.0
+            pill = QGraphicsRectItem(pt.x() - pill_w / 2.0, pt.y() - pill_h / 2.0, pill_w, pill_h)
+            pill.setBrush(QBrush(QColor(BG_CARD)))
+            pill.setPen(QPen(QColor(BORDER), 1.0))
+            pill.setZValue(4)
+            self._scene.addItem(pill)
+            txt.setPos(pt.x() - tb.width() / 2.0, pt.y() - tb.height() / 2.0)
+            txt.setZValue(5)
+            self._scene.addItem(txt)
+        return path
+
+
+class CaseTimelineStripWidget(QWidget):
+    """Horizontal normalized timeline strip for Case Detail (Disco Screenshot 3 light mode)."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedHeight(78)
+        self._rel_positions: List[float] = []
+        self._highlights: set = set()
+        self._start_txt: str = ""
+        self._end_txt: str = ""
+
+    def set_events(self, events_df: pd.DataFrame, highlights: set) -> None:
+        self._highlights = set(highlights)
+        self._rel_positions = []
+        self._start_txt = ""
+        self._end_txt = ""
+        if events_df is not None and not events_df.empty and "time:timestamp" in events_df.columns:
+            ts = pd.to_datetime(events_df["time:timestamp"], utc=True, errors="coerce")
+            t0, t1 = ts.min(), ts.max()
+            if pd.notna(t0) and pd.notna(t1):
+                span = max((t1 - t0).total_seconds(), 1.0)
+                rels = ((ts - t0).dt.total_seconds().fillna(0.0) / span).to_numpy()
+                self._rel_positions = [float(max(0.0, min(1.0, r))) for r in rels]
+                self._start_txt = t0.strftime("%d %b %Y %H:%M")
+                self._end_txt = t1.strftime("%d %b %Y %H:%M")
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+
+        painter.setPen(QPen(QColor(BORDER), 1))
+        painter.setBrush(QColor(BG_CARD))
+        painter.drawRoundedRect(0, 0, w - 1, h - 1, 8, 8)
+
+        if not self._rel_positions:
+            painter.setPen(QColor(TEXT_MUTED))
+            painter.drawText(self.rect(), Qt.AlignCenter, "Pilih case untuk melihat garis waktu event.")
+            return
+
+        pad_l, pad_r, pad_t, pad_b = 14, 14, 14, 24
+        plot_w = max(w - pad_l - pad_r, 20)
+        plot_h = max(h - pad_t - pad_b, 16)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#EFF6FF"))
+        painter.drawRoundedRect(pad_l, pad_t + plot_h - 10, plot_w, 8, 3, 3)
+
+        for idx, pos in enumerate(self._rel_positions):
+            x = int(pad_l + pos * plot_w)
+            is_hl = idx in self._highlights
+            bar_h = plot_h if is_hl else int(plot_h * 0.72)
+            y = pad_t + plot_h - bar_h
+            painter.setPen(QPen(QColor("#D97706" if is_hl else NAVY), 2.5 if is_hl else 1.8))
+            painter.drawLine(x, y, x, pad_t + plot_h)
+
+        f = QFont(painter.font())
+        f.setPixelSize(11)
+        painter.setFont(f)
+        painter.setPen(QColor(TEXT_MUTED))
+        painter.drawText(pad_l, h - 7, self._start_txt)
+        painter.drawText(QRect(pad_l, h - 20, plot_w, 16), Qt.AlignRight | Qt.AlignVCenter, self._end_txt)
+
+
 # ======================================================================
 # DIALOGS (INFO, ABOUT, ACTIVITIES, FAST/SLOW, EXPORT)
 # ======================================================================
@@ -1526,6 +2259,7 @@ class ChecklistDrawer(QFrame):
     """Right-side sliding drawer panel for Lampiran A demonstration checklist."""
 
     navigate_to_tab = Signal(int)
+    navigate_to_query = Signal(str)
     progress_changed = Signal(str)
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -1585,19 +2319,26 @@ class ChecklistDrawer(QFrame):
         c_layout.setContentsMargins(0, 0, 0, 0)
         c_layout.setSpacing(10)
 
-        # 10 checklist items Tahap 1 (tanpa penomoran dekoratif; indeks tab diperbarui dengan tab Process Discovery di indeks 1)
+        # 10 checklist items Tahap 1 (indeks tab Disco: 0=Data, 1=Map, 2=Statistics, 3=Cases, 4=Discovery)
         self.items_data = [
             ("Aplikasi dibuka tanpa modifikasi kode", True, 0),
             ("BPIC17 XES diimpor dan overview tampil", False, 0),
             ("11.7 A dan B terjawab", False, 2),
             ("11.7 C, D, E menampilkan filter, jumlah, durasi", False, 2),
-            ("11.15 menampilkan case dengan fraud 2x complete", False, 3),
-            ("11.18 menampilkan bukti resource sama", False, 3),
-            ("11.22 menampilkan count, persentase, order", False, 4),
-            ("Case Explorer dan ekspor CSV berfungsi", False, 5),
+            ("11.15 menampilkan case dengan fraud 2x complete", False, 2),
+            ("11.18 menampilkan bukti resource sama", False, 2),
+            ("11.22 menampilkan count, persentase, order", False, 2),
+            ("Case Explorer dan ekspor CSV berfungsi", False, 3),
             ("Log sintetis edge cases dimuat", False, 0),
             ("Seluruh anggota dapat menjelaskan bagiannya", False, 0),
         ]
+        self._preset_by_idx = {
+            2: "11.7 A",
+            3: "11.7 C",
+            4: "11.15",
+            5: "11.18",
+            6: "11.22",
+        }
 
         self.checkboxes: List[QCheckBox] = []
         for i, (text, default_val, target_tab) in enumerate(self.items_data):
@@ -1619,7 +2360,11 @@ class ChecklistDrawer(QFrame):
                 btn_goto.setStyleSheet(
                     f"background-color: transparent; border: none; color: {BLUE_LINK}; font-size: 12px; font-weight: 600;"
                 )
-                btn_goto.clicked.connect(lambda _, t=target_tab: self.navigate_to_tab.emit(t))
+                if i in self._preset_by_idx:
+                    qc = self._preset_by_idx[i]
+                    btn_goto.clicked.connect(lambda _, q=qc: self.navigate_to_query.emit(q))
+                else:
+                    btn_goto.clicked.connect(lambda _, t=target_tab: self.navigate_to_tab.emit(t))
                 row.addWidget(btn_goto)
 
             self.checkboxes.append(cb)
@@ -1636,10 +2381,10 @@ class ChecklistDrawer(QFrame):
 
         t2_items = [
             ("Sepsis Log diimpor dan ringkasan tampil", 0),
-            ("Alpha Miner menghasilkan Petri net", 1),
-            ("Inductive Miner menghasilkan Petri net", 1),
-            ("Soundness dan 4 metrik kualitas dievaluasi", 1),
-            ("Ekspor gambar Petri net atau metrik CSV", 1),
+            ("Alpha Miner menghasilkan Petri net", 4),
+            ("Inductive Miner menghasilkan Petri net", 4),
+            ("Soundness dan 4 metrik kualitas dievaluasi", 4),
+            ("Ekspor gambar Petri net atau metrik CSV", 4),
         ]
         self.tahap2_checkboxes: List[QCheckBox] = []
         for text, target_tab in t2_items:
@@ -1715,7 +2460,7 @@ class ChecklistDrawer(QFrame):
 # ======================================================================
 @dataclass
 class FullAnalysisBundle:
-    """Immutable bundle containing all analysis results for FBPM Chapter 11."""
+    """Immutable bundle containing all analysis results for FBPM Chapter 11 & Disco views."""
 
     context: EventLogContext
     report: ValidationReport
@@ -1724,6 +2469,11 @@ class FullAnalysisBundle:
     ex1115: Exercise1115Result
     ex1118: Exercise1118Result
     ex1122: Exercise1122Result
+    dfg: Optional[DfgResult] = None
+    variants: Optional[VariantsResult] = None
+    resource_stats: Optional[ResourceStatsResult] = None
+    timeline_stats: Optional[TimelineStatsResult] = None
+    anim_timeline: Optional[AnimationTimelineData] = None
     case_category_tags: Dict[str, str] = field(default_factory=dict)
 
 
@@ -1801,8 +2551,15 @@ class AnalysisWorker(QThread):
             self.progress_changed.emit(92, "Menghitung Exercise 11.18...")
             r1118 = analyze_exercise_11_18(ctx, res_1115=r1115)
 
-            self.progress_changed.emit(97, "Menghitung Exercise 11.22...")
+            self.progress_changed.emit(95, "Menghitung Exercise 11.22...")
             r1122 = analyze_exercise_11_22(ctx)
+
+            self.progress_changed.emit(97, "Menyusun peta DFG, varian, & statistik...")
+            dfg_res = compute_dfg_data(ctx)
+            var_res = compute_variants_data(ctx)
+            res_stats = compute_resource_stats(ctx)
+            tl_stats = compute_timeline_stats(ctx, variants_res=var_res, resource_res=res_stats)
+            anim_tl = compute_dfg_animation_tokens(ctx)
 
             tags_map = _compute_case_category_tags(ov, r117, r1115, r1118, r1122)
 
@@ -1814,6 +2571,11 @@ class AnalysisWorker(QThread):
                 ex1115=r1115,
                 ex1118=r1118,
                 ex1122=r1122,
+                dfg=dfg_res,
+                variants=var_res,
+                resource_stats=res_stats,
+                timeline_stats=tl_stats,
+                anim_timeline=anim_tl,
                 case_category_tags=tags_map,
             )
             self.progress_changed.emit(100, "Siap")
@@ -1896,6 +2658,9 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(APP_STYLESHEET)
 
         self.bundle: Optional[FullAnalysisBundle] = None
+        self._original_bundle: Optional[FullAnalysisBundle] = None
+        self._is_filtered_run: bool = False
+        self.active_filter_desc: str = ""
         self.worker: Optional[AnalysisWorker] = None
         self.discovery_result: Optional[DiscoveryRunResult] = None
         self.discovery_worker: Optional[DiscoveryWorker] = None
@@ -1909,8 +2674,19 @@ class MainWindow(QMainWindow):
         self.seen_disc_eval: bool = False
         self.f02_unit: str = "hari"  # "hari", "jam", "detik"
         self.f02_precision: int = 2
-        self.selected_117_sub: str = "11.7 A"
-        self.selected_1518_sub: str = "11.15"
+        self.selected_query_code: str = "11.7 A"
+        self.stats_chart_mode: int = 0
+        self.stats_sub_mode: str = "cases"
+        self.map_metric_mode: str = "freq_event"
+        self.selected_variant_filter: Optional[str] = None
+        self.case_detail_mode: str = "graph"
+        self._custom_filter_result: Optional[GenericFilterResult] = None
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(45)
+        self._anim_timer.timeout.connect(self._on_map_anim_tick)
+        self._anim_playing: bool = False
+        self._anim_progress: float = 0.0
 
         self._setup_ui()
         QTimer.singleShot(150, self._prewarm_pm4py)
@@ -1926,6 +2702,7 @@ class MainWindow(QMainWindow):
         threading.Thread(target=self._do_prewarm_pm4py, daemon=True).start()
 
     def closeEvent(self, event) -> None:
+        self._stop_map_animation()
         if self.worker is not None and self.worker.isRunning():
             self.worker.wait(5000)
         if self.discovery_worker is not None and self.discovery_worker.isRunning():
@@ -1948,8 +2725,32 @@ class MainWindow(QMainWindow):
         # 1. Header (height 64px, deep navy #0B1F5C)
         self._setup_header(c_layout)
 
-        # 2. Main Tabs (Data, Process Discovery, Exercise 11.7, Exercise 11.15 & 11.18, Exercise 11.22, Case Explorer)
+        # 2. Main Tabs (Disco-aligned: Data, Map, Statistics, Cases + Tahap 2 Discovery)
         c_layout.addWidget(self._setup_tab_bar())
+
+        # Stackable Subset Filter Banner (hidden when viewing full log)
+        self.filter_banner = QFrame()
+        self.filter_banner.setObjectName("ActiveFilterBanner")
+        self.filter_banner.setFixedHeight(38)
+        self.filter_banner.setStyleSheet(
+            f"QFrame#ActiveFilterBanner {{ background-color: {BLUE_BG}; border-bottom: 1px solid {BLUE_BORDER}; }}"
+        )
+        fb_l = QHBoxLayout(self.filter_banner)
+        fb_l.setContentsMargins(24, 0, 24, 0)
+        fb_l.setSpacing(12)
+        self.lbl_filter_banner = QLabel("")
+        self.lbl_filter_banner.setStyleSheet(f"color: {SELECTION_TEXT}; font-size: 13px; font-weight: 600;")
+        fb_l.addWidget(self.lbl_filter_banner, stretch=1)
+        self.btn_reset_global_filter = QPushButton("Reset ke Log Penuh")
+        self.btn_reset_global_filter.setFixedHeight(26)
+        self.btn_reset_global_filter.setStyleSheet(
+            f"QPushButton {{ background-color: {BG_CARD}; color: {NAVY}; border: 1px solid {BLUE_BORDER}; "
+            f"border-radius: 6px; padding: 0 12px; font-size: 12px; font-weight: 700; }}"
+        )
+        self.btn_reset_global_filter.clicked.connect(self._reset_active_log_filter)
+        fb_l.addWidget(self.btn_reset_global_filter)
+        self.filter_banner.setVisible(False)
+        c_layout.addWidget(self.filter_banner)
 
         # Area isi tab (Stacked or QTabWidget content)
         self.body_stack = QTabWidget()
@@ -1958,18 +2759,16 @@ class MainWindow(QMainWindow):
         self.body_stack.setStyleSheet(f"QTabWidget#BodyStack {{ background-color: {BG_CANVAS}; border: none; }}")
 
         self.tab_data = self._create_tab_data()
+        self.tab_map = self._create_tab_map()
+        self.tab_statistics = self._create_tab_statistics()
+        self.tab_cases = self._create_tab_cases()
         self.tab_discovery = self._create_tab_discovery()
-        self.tab_117 = self._create_tab_117()
-        self.tab_1518 = self._create_tab_1115_1118()
-        self.tab_1122 = self._create_tab_1122()
-        self.tab_explorer = self._create_tab_explorer()
 
         self.body_stack.addTab(self.tab_data, "Data")
-        self.body_stack.addTab(self.tab_discovery, "Process Discovery")
-        self.body_stack.addTab(self.tab_117, "Exercise 11.7")
-        self.body_stack.addTab(self.tab_1518, "Exercise 11.15 & 11.18")
-        self.body_stack.addTab(self.tab_1122, "Exercise 11.22")
-        self.body_stack.addTab(self.tab_explorer, "Case Explorer")
+        self.body_stack.addTab(self.tab_map, "Map")
+        self.body_stack.addTab(self.tab_statistics, "Statistics")
+        self.body_stack.addTab(self.tab_cases, "Cases")
+        self.body_stack.addTab(self.tab_discovery, "Discovery")
 
         c_layout.addWidget(self.body_stack, stretch=1)
 
@@ -1978,6 +2777,7 @@ class MainWindow(QMainWindow):
         # 3. Right Checklist Drawer (Lampiran A)
         self.drawer = ChecklistDrawer(self)
         self.drawer.navigate_to_tab.connect(self._on_navigate_from_drawer)
+        self.drawer.navigate_to_query.connect(self._on_navigate_query_from_drawer)
         self.drawer.progress_changed.connect(lambda p: self.btn_checklist_chip.setText(f"Checklist {p}"))
         self.drawer.hide()
         root_layout.addWidget(self.drawer)
@@ -2087,11 +2887,10 @@ class MainWindow(QMainWindow):
         self.tab_buttons: List[QPushButton] = []
         tab_names = [
             "Data",
-            "Process Discovery",
-            "Exercise 11.7",
-            "Exercise 11.15 && 11.18",
-            "Exercise 11.22",
-            "Case Explorer",
+            "Map",
+            "Statistics",
+            "Cases",
+            "Discovery",
         ]
 
         for i, name in enumerate(tab_names):
@@ -2107,6 +2906,8 @@ class MainWindow(QMainWindow):
         return bar_widget
 
     def _set_active_tab(self, idx: int) -> None:
+        if idx != 1:
+            self._stop_map_animation()
         self.body_stack.setCurrentIndex(idx)
         self._update_tab_button_styles(idx)
 
@@ -2919,75 +3720,807 @@ class MainWindow(QMainWindow):
         self.btn_checklist_chip.setText(f"Checklist {self.drawer.get_progress_text()}")
 
     # ------------------------------------------------------------------
-    # TAB 2: EXERCISE 11.7 (A–E)
+    # TAB 2: MAP (DISCO-STYLE DFG + PROCESS ANIMATION + SECONDARY METRICS)
     # ------------------------------------------------------------------
-    def _create_tab_117(self) -> QWidget:
+    def _create_tab_map(self) -> QWidget:
         widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(24, 20, 24, 20)
+        root = QVBoxLayout(widget)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        toolbar = QFrame()
+        toolbar.setObjectName("MapToolbar")
+        toolbar.setFixedHeight(50)
+        toolbar.setStyleSheet(
+            f"QFrame#MapToolbar {{ background-color: {BG_CARD}; border-bottom: 1px solid {BORDER}; }}"
+        )
+        tb_l = QHBoxLayout(toolbar)
+        tb_l.setContentsMargins(20, 0, 20, 0)
+        tb_l.setSpacing(12)
+
+        lbl_z = QLabel("Zoom:")
+        lbl_z.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 13px; font-weight: 600;")
+        tb_l.addWidget(lbl_z)
+
+        self.slider_map_zoom = QSlider(Qt.Horizontal)
+        self.slider_map_zoom.setRange(25, 200)
+        self.slider_map_zoom.setValue(100)
+        self.slider_map_zoom.setFixedWidth(150)
+        self.slider_map_zoom.valueChanged.connect(self._on_map_zoom_changed)
+        tb_l.addWidget(self.slider_map_zoom)
+
+        self.lbl_map_zoom = QLabel("100%")
+        self.lbl_map_zoom.setFixedWidth(44)
+        self.lbl_map_zoom.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 600;")
+        tb_l.addWidget(self.lbl_map_zoom)
+
+        btn_reset_zoom = QPushButton("Reset zoom")
+        btn_reset_zoom.setFixedHeight(30)
+        btn_reset_zoom.clicked.connect(lambda: self.slider_map_zoom.setValue(100))
+        tb_l.addWidget(btn_reset_zoom)
+
+        tb_l.addStretch()
+
+        self.map_search = QLineEdit()
+        self.map_search.setFixedWidth(250)
+        self.map_search.setPlaceholderText("Cari aktivitas di peta...")
+        self.map_search.textChanged.connect(lambda _: self._render_tab_map())
+        tb_l.addWidget(self.map_search)
+
+        self.btn_map_filter = QPushButton("Filter && Kueri")
+        self.btn_map_filter.setFixedHeight(32)
+        self.btn_map_filter.setStyleSheet(
+            f"QPushButton {{ background-color: {NAVY}; color: #FFFFFF; border: none; "
+            f"border-radius: 8px; padding: 0 14px; font-weight: 600; font-size: 13px; }} "
+            f"QPushButton:hover {{ background-color: #16307A; }}"
+        )
+        self.btn_map_filter.clicked.connect(lambda: self._open_filter_workbench())
+        tb_l.addWidget(self.btn_map_filter)
+
+        root.addWidget(toolbar)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        canvas_wrap = QVBoxLayout()
+        canvas_wrap.setContentsMargins(0, 0, 0, 0)
+        canvas_wrap.setSpacing(0)
+
+        self.dfg_view = DfgGraphicsView()
+        self.dfg_view.node_selected.connect(self._on_map_node_selected)
+        canvas_wrap.addWidget(self.dfg_view, stretch=1)
+
+        map_footer = QFrame()
+        map_footer.setObjectName("MapFooter")
+        map_footer.setFixedHeight(44)
+        map_footer.setStyleSheet(
+            f"QFrame#MapFooter {{ background-color: {BG_CARD}; border-top: 1px solid {BORDER}; }}"
+        )
+        mf_l = QHBoxLayout(map_footer)
+        mf_l.setContentsMargins(16, 0, 16, 0)
+        mf_l.setSpacing(10)
+
+        self.btn_map_anim = QPushButton("▶ Animasi")
+        self.btn_map_anim.setFixedHeight(28)
+        self.btn_map_anim.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_map_anim.setStyleSheet(
+            f"QPushButton {{ background-color: {BG_SURFACE_MUTED}; color: {NAVY}; border: 1px solid {BORDER}; "
+            f"border-radius: 6px; padding: 0 12px; font-weight: 700; font-size: 12px; }}"
+        )
+        self.btn_map_anim.clicked.connect(self._toggle_map_animation)
+        mf_l.addWidget(self.btn_map_anim)
+
+        self.slider_map_anim = QSlider(Qt.Horizontal)
+        self.slider_map_anim.setRange(0, 1000)
+        self.slider_map_anim.setValue(0)
+        self.slider_map_anim.setFixedWidth(180)
+        self.slider_map_anim.valueChanged.connect(self._on_map_anim_scrub)
+        mf_l.addWidget(self.slider_map_anim)
+
+        self.cmb_map_speed = QComboBox()
+        self.cmb_map_speed.addItems(["1x", "2x", "5x"])
+        self.cmb_map_speed.setFixedHeight(28)
+        self.cmb_map_speed.setFixedWidth(64)
+        mf_l.addWidget(self.cmb_map_speed)
+
+        self.lbl_map_anim_time = QLabel("Siap animasi")
+        self.lbl_map_anim_time.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+        mf_l.addWidget(self.lbl_map_anim_time)
+
+        self.lbl_map_status = QLabel("Klik node untuk rincian atau saring kasus.")
+        self.lbl_map_status.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+        mf_l.addWidget(self.lbl_map_status, stretch=1)
+
+        self.btn_map_filter_selected = QPushButton("Saring ke Log Aktif")
+        self.btn_map_filter_selected.setFixedHeight(28)
+        self.btn_map_filter_selected.setVisible(False)
+        self.btn_map_filter_selected.clicked.connect(self._filter_selected_map_activity)
+        mf_l.addWidget(self.btn_map_filter_selected)
+        canvas_wrap.addWidget(map_footer)
+
+        body.addLayout(canvas_wrap, stretch=1)
+
+        detail_panel = QFrame()
+        detail_panel.setObjectName("MapDetailPanel")
+        detail_panel.setFixedWidth(256)
+        detail_panel.setStyleSheet(
+            f"QFrame#MapDetailPanel {{ background-color: {BG_CARD}; border-left: 1px solid {BORDER}; }}"
+        )
+        dp_l = QVBoxLayout(detail_panel)
+        dp_l.setContentsMargins(16, 16, 16, 16)
+        dp_l.setSpacing(12)
+
+        lbl_det_hdr = QLabel("Detail Peta Proses")
+        lbl_det_hdr.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {TEXT_PRIMARY};")
+        dp_l.addWidget(lbl_det_hdr)
+
+        sliders_row = QHBoxLayout()
+        sliders_row.setSpacing(20)
+
+        col_act = QVBoxLayout()
+        col_act.setAlignment(Qt.AlignHCenter)
+        lbl_a_hdr = QLabel("Aktivitas")
+        lbl_a_hdr.setAlignment(Qt.AlignCenter)
+        lbl_a_hdr.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {TEXT_MUTED};")
+        col_act.addWidget(lbl_a_hdr)
+        self.slider_map_acts = QSlider(Qt.Vertical)
+        self.slider_map_acts.setRange(5, 100)
+        self.slider_map_acts.setValue(100)
+        self.slider_map_acts.setFixedHeight(165)
+        self.slider_map_acts.valueChanged.connect(self._on_map_sliders_changed)
+        col_act.addWidget(self.slider_map_acts, alignment=Qt.AlignHCenter)
+        self.lbl_map_acts_val = QLabel("100%")
+        self.lbl_map_acts_val.setAlignment(Qt.AlignCenter)
+        self.lbl_map_acts_val.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {TEXT_PRIMARY};")
+        col_act.addWidget(self.lbl_map_acts_val)
+        sliders_row.addLayout(col_act)
+
+        col_path = QVBoxLayout()
+        col_path.setAlignment(Qt.AlignHCenter)
+        lbl_p_hdr = QLabel("Jalur")
+        lbl_p_hdr.setAlignment(Qt.AlignCenter)
+        lbl_p_hdr.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {TEXT_MUTED};")
+        col_path.addWidget(lbl_p_hdr)
+        self.slider_map_paths = QSlider(Qt.Vertical)
+        self.slider_map_paths.setRange(0, 100)
+        self.slider_map_paths.setValue(35)
+        self.slider_map_paths.setFixedHeight(165)
+        self.slider_map_paths.valueChanged.connect(self._on_map_sliders_changed)
+        col_path.addWidget(self.slider_map_paths, alignment=Qt.AlignHCenter)
+        self.lbl_map_paths_val = QLabel("35%")
+        self.lbl_map_paths_val.setAlignment(Qt.AlignCenter)
+        self.lbl_map_paths_val.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {TEXT_PRIMARY};")
+        col_path.addWidget(self.lbl_map_paths_val)
+        sliders_row.addLayout(col_path)
+
+        dp_l.addLayout(sliders_row)
+
+        div_m = QFrame()
+        div_m.setFixedHeight(1)
+        div_m.setStyleSheet(f"background-color: {BORDER}; border: none;")
+        dp_l.addWidget(div_m)
+
+        lbl_metric_hdr = QLabel("Metrik Peta (DFG)")
+        lbl_metric_hdr.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {TEXT_PRIMARY};")
+        dp_l.addWidget(lbl_metric_hdr)
+
+        self.btn_map_freq = QPushButton("Frekuensi")
+        self.btn_map_freq.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_map_freq.clicked.connect(lambda: self._set_map_metric("freq"))
+        dp_l.addWidget(self.btn_map_freq)
+
+        self.btn_map_perf = QPushButton("Performa")
+        self.btn_map_perf.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_map_perf.clicked.connect(lambda: self._set_map_metric("perf"))
+        dp_l.addWidget(self.btn_map_perf)
+
+        self.cmb_map_metric = QComboBox()
+        self.cmb_map_metric.addItems([
+            "Absolut (Event)",
+            "Frekuensi Case",
+            "Rata-rata Durasi",
+            "Median Durasi",
+        ])
+        self.cmb_map_metric.currentIndexChanged.connect(self._on_map_metric_combo_changed)
+        dp_l.addWidget(self.cmb_map_metric)
+
+        self.chk_map_secondary = QCheckBox("Tampilkan metrik sekunder")
+        self.chk_map_secondary.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
+        self.chk_map_secondary.stateChanged.connect(lambda _: self._render_tab_map())
+        dp_l.addWidget(self.chk_map_secondary)
+
+        self.lbl_map_counts = QLabel("Menampilkan — aktivitas, — jalur")
+        self.lbl_map_counts.setWordWrap(True)
+        self.lbl_map_counts.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+        dp_l.addWidget(self.lbl_map_counts)
+
+        dp_l.addStretch()
+        body.addWidget(detail_panel)
+
+        root.addLayout(body, stretch=1)
+        self._selected_map_activity: str = ""
+        self._update_map_metric_buttons()
+        return widget
+
+    def _on_map_zoom_changed(self, val: int) -> None:
+        self.lbl_map_zoom.setText(f"{val}%")
+        self.dfg_view.set_zoom_pct(val)
+
+    def _on_map_sliders_changed(self) -> None:
+        self.lbl_map_acts_val.setText(f"{self.slider_map_acts.value()}%")
+        self.lbl_map_paths_val.setText(f"{self.slider_map_paths.value()}%")
+        self._render_tab_map()
+
+    def _on_map_metric_combo_changed(self, idx: int) -> None:
+        modes = ["freq_event", "freq_case", "perf_mean", "perf_median"]
+        self.map_metric_mode = modes[idx] if 0 <= idx < len(modes) else "freq_event"
+        self._update_map_metric_buttons()
+        self._render_tab_map()
+
+    def _set_map_metric(self, mode: str) -> None:
+        mapping = {
+            "freq": ("freq_event", 0),
+            "freq_event": ("freq_event", 0),
+            "freq_case": ("freq_case", 1),
+            "perf": ("perf_mean", 2),
+            "perf_mean": ("perf_mean", 2),
+            "perf_median": ("perf_median", 3),
+        }
+        norm_mode, cmb_idx = mapping.get(mode, ("freq_event", 0))
+        self.map_metric_mode = norm_mode
+        self.cmb_map_metric.blockSignals(True)
+        self.cmb_map_metric.setCurrentIndex(cmb_idx)
+        self.cmb_map_metric.blockSignals(False)
+        self._update_map_metric_buttons()
+        self._render_tab_map()
+
+    def _update_map_metric_buttons(self) -> None:
+        is_perf = self.map_metric_mode.startswith("perf")
+        for btn, active in ((self.btn_map_freq, not is_perf), (self.btn_map_perf, is_perf)):
+            if active:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {NAVY}; color: #FFFFFF; border: 1px solid {NAVY}; "
+                    f"border-radius: 8px; padding: 6px 12px; font-weight: 700; font-size: 12px; text-align: left; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {BG_SURFACE_MUTED}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER}; "
+                    f"border-radius: 8px; padding: 6px 12px; font-weight: 500; font-size: 12px; text-align: left; }} "
+                    f"QPushButton:hover {{ background-color: {SELECTION_BG}; }}"
+                )
+
+    def _toggle_map_animation(self) -> None:
+        if not self.bundle or not self.bundle.anim_timeline or not self.bundle.anim_timeline.segments:
+            return
+        if self._anim_playing:
+            self._stop_map_animation()
+        else:
+            if self._anim_progress >= 0.995:
+                self._anim_progress = 0.0
+            self._anim_playing = True
+            self.btn_map_anim.setText("⏸ Jeda")
+            self._anim_timer.start()
+
+    def _stop_map_animation(self) -> None:
+        self._anim_playing = False
+        self._anim_timer.stop()
+        if hasattr(self, "btn_map_anim"):
+            self.btn_map_anim.setText("▶ Animasi")
+        if hasattr(self, "dfg_view"):
+            self.dfg_view.clear_animation_tokens()
+
+    def _on_map_anim_tick(self) -> None:
+        if not self.bundle or not self.bundle.anim_timeline:
+            self._stop_map_animation()
+            return
+        spd_mult = [1.0, 2.0, 5.0][self.cmb_map_speed.currentIndex()] if hasattr(self, "cmb_map_speed") else 1.0
+        self._anim_progress += 0.004 * spd_mult
+        if self._anim_progress > 1.0:
+            self._anim_progress = 0.0
+        self.slider_map_anim.blockSignals(True)
+        self.slider_map_anim.setValue(int(self._anim_progress * 1000))
+        self.slider_map_anim.blockSignals(False)
+        self._render_anim_frame()
+
+    def _on_map_anim_scrub(self, val: int) -> None:
+        self._anim_progress = val / 1000.0
+        self._render_anim_frame()
+
+    def _render_anim_frame(self) -> None:
+        if not self.bundle or not self.bundle.anim_timeline:
+            return
+        atl = self.bundle.anim_timeline
+        cnt = self.dfg_view.update_animation_frame(atl.segments, self._anim_progress)
+        pct_i = int(round(self._anim_progress * 100))
+        self.lbl_map_anim_time.setText(f"{pct_i}% ({cnt} token)")
+
+    def _on_map_node_selected(self, act_name: str) -> None:
+        self._selected_map_activity = act_name
+        if self.bundle and self.bundle.dfg:
+            match = next((n for n in self.bundle.dfg.nodes if n["activity"] == act_name), None)
+            if match:
+                self.lbl_map_status.setText(
+                    f"Dipilih: {act_name} — {fmt_int(match['event_count'])} ev, "
+                    f"{fmt_int(match['case_count'])} case"
+                )
+                self.btn_map_filter_selected.setVisible(True)
+                return
+        self.lbl_map_status.setText(f"Dipilih: {act_name}")
+        self.btn_map_filter_selected.setVisible(bool(act_name))
+
+    def _filter_selected_map_activity(self) -> None:
+        if not self._selected_map_activity or not self.bundle:
+            return
+        self._open_filter_workbench(preset="custom", activity_a=self._selected_map_activity)
+
+    def _render_tab_map(self) -> None:
+        b = self.bundle
+        if not b or not b.dfg:
+            return
+        self._stop_map_animation()
+        n_nodes, n_edges = self.dfg_view.render_dfg(
+            b.dfg,
+            act_pct=self.slider_map_acts.value(),
+            path_pct=self.slider_map_paths.value(),
+            metric_mode=self.map_metric_mode,
+            search_query=self.map_search.text(),
+            precision=self.f02_precision,
+            show_secondary=self.chk_map_secondary.isChecked(),
+        )
+        self.lbl_map_counts.setText(
+            f"Menampilkan {n_nodes} dari {len(b.dfg.nodes)} aktivitas, {n_edges} dari {len(b.dfg.edges)} jalur."
+        )
+
+    # ------------------------------------------------------------------
+    # TAB 3: STATISTICS (DISCO SIDEBAR + OVERVIEW / ACTIVITY / RESOURCE / FILTER & KUERI)
+    # ------------------------------------------------------------------
+    def _create_tab_statistics(self) -> QWidget:
+        widget = QWidget()
+        root = QHBoxLayout(widget)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        sidebar = QFrame()
+        sidebar.setObjectName("StatsSidebar")
+        sidebar.setFixedWidth(235)
+        sidebar.setStyleSheet(
+            f"QFrame#StatsSidebar {{ background-color: {BG_CARD}; border-right: 1px solid {BORDER}; }}"
+        )
+        sb_l = QVBoxLayout(sidebar)
+        sb_l.setContentsMargins(14, 18, 14, 18)
+        sb_l.setSpacing(8)
+
+        lbl_sb_hdr = QLabel("Tampilan Statistik")
+        lbl_sb_hdr.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; font-weight: 700; padding-left: 6px;")
+        sb_l.addWidget(lbl_sb_hdr)
+
+        self.stats_nav_buttons: List[QPushButton] = []
+        nav_defs = [
+            ("Ringkasan", "Statistik global log"),
+            ("Aktivitas", "Kelas aktivitas"),
+            ("Resource", "Beban kerja resource"),
+            ("Filter && Kueri", "Bab 11 && filter kustom"),
+        ]
+        for idx, (title_txt, sub_txt) in enumerate(nav_defs):
+            btn = QPushButton(f"{title_txt}\n{sub_txt}")
+            btn.setFixedHeight(54)
+            btn.setCursor(QCursor(Qt.PointingHandCursor))
+            btn.clicked.connect(lambda _, i=idx: self._select_stats_view(i))
+            self.stats_nav_buttons.append(btn)
+            sb_l.addWidget(btn)
+
+        sb_l.addStretch()
+        root.addWidget(sidebar)
+
+        self.stats_stack = QStackedWidget()
+        self.stats_stack.setStyleSheet(f"background-color: {BG_CANVAS};")
+
+        self.stats_page_overview = self._build_stats_overview_page()
+        self.stats_page_activity = self._build_stats_activity_page()
+        self.stats_page_resource = self._build_stats_resource_page()
+        self.stats_page_filter = self._build_stats_filter_page()
+
+        self.stats_stack.addWidget(self.stats_page_overview)
+        self.stats_stack.addWidget(self.stats_page_activity)
+        self.stats_stack.addWidget(self.stats_page_resource)
+        self.stats_stack.addWidget(self.stats_page_filter)
+
+        root.addWidget(self.stats_stack, stretch=1)
+        self._select_stats_view(0)
+        return widget
+
+    def _build_stats_overview_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(14)
 
-        # 5 Answer Cards in 1 row (11.7 A - E)
-        cards_row = QHBoxLayout()
-        cards_row.setSpacing(12)
-        self.cards_117: Dict[str, KartuAngka] = {}
-        defs_117 = [
-            ("11.7 A", "Total case"),
-            ("11.7 B", "Rata-rata durasi"),
-            ("11.7 C", "Berhasil"),
-            ("11.7 D", "Tidak berhasil"),
-            ("11.7 E", "Dibatalkan"),
-        ]
-        for code, label in defs_117:
-            c = KartuAngka(code=code, value="—", label=label, height=100)
-            c.clicked.connect(lambda q=code: self._select_117_sub(q))
-            self.cards_117[code] = c
-            cards_row.addWidget(c)
-        layout.addLayout(cards_row)
-
-        # Overlap C/D & Endpoint E note
-        self.lbl_117_notes = QLabel("Klik salah satu kartu di atas untuk melihat rincian dan bukti case.")
-        self.lbl_117_notes.setWordWrap(True)
-        self.lbl_117_notes.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 13px;")
-        layout.addWidget(self.lbl_117_notes)
-
-        # Selected sub-question header + rule + mean duration badge
-        rule_row = QHBoxLayout()
-        rule_row.setSpacing(10)
-        self.lbl_117_rule = QLabel("Aturan filter 11.7 A:")
-        self.lbl_117_rule.setStyleSheet(f"background: transparent; border: none; font-size: 14px; font-weight: 600; color: {TEXT_PRIMARY};")
-        rule_row.addWidget(self.lbl_117_rule)
-        rule_row.addStretch()
-
-        self.lbl_117_dur_badge = QLabel("")
-        self.lbl_117_dur_badge.setStyleSheet(
-            f"background-color: {BLUE_BG}; color: {BLUE_LINK}; "
-            f"border: 1px solid {BLUE_BORDER}; border-radius: 6px; padding: 4px 10px; font-size: 13px; font-weight: 600;"
+        hdr_row = QHBoxLayout()
+        lbl_h = QLabel("Ringkasan Statistik Global")
+        lbl_h.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {TEXT_PRIMARY};")
+        hdr_row.addWidget(lbl_h)
+        hdr_row.addStretch()
+        btn_go_filter = QPushButton("Filter && Kueri Bab 11")
+        btn_go_filter.setStyleSheet(
+            f"QPushButton {{ background-color: {NAVY}; color: #FFFFFF; border: none; border-radius: 8px; padding: 6px 14px; font-weight: 600; }}"
         )
-        self.lbl_117_dur_badge.setVisible(False)
-        rule_row.addWidget(self.lbl_117_dur_badge)
-        layout.addLayout(rule_row)
+        btn_go_filter.clicked.connect(lambda: self._select_stats_view(3))
+        hdr_row.addWidget(btn_go_filter)
+        layout.addLayout(hdr_row)
 
-        self.table_117 = QTableView()
-        self.table_117.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.table_117.horizontalHeader().setStretchLastSection(True)
-        self.table_117.verticalHeader().setVisible(False)
-        self.table_117.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table_117.clicked.connect(lambda idx: self._on_tab_table_clicked(idx, "_raw_ids_117", self.strip_117, self.selected_117_sub))
-        layout.addWidget(self.table_117, stretch=1)
+        top_box = QFrame()
+        top_box.setObjectName("StatsOverviewTop")
+        top_box.setStyleSheet(
+            f"QFrame#StatsOverviewTop {{ background-color: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 12px; }}"
+        )
+        top_l = QHBoxLayout(top_box)
+        top_l.setContentsMargins(14, 14, 14, 14)
+        top_l.setSpacing(14)
 
-        self.strip_117 = StripAlur()
-        layout.addWidget(self.strip_117)
+        chart_pills_col = QVBoxLayout()
+        chart_pills_col.setSpacing(6)
+        self.stats_chart_buttons: List[QPushButton] = []
+        chart_labels = [
+            "Event dari waktu ke waktu",
+            "Case aktif per waktu",
+            "Varian case",
+            "Event per case",
+            "Durasi case",
+            "Utilisasi resource",
+        ]
+        for idx, c_lbl in enumerate(chart_labels):
+            b = QPushButton(c_lbl)
+            b.setFixedWidth(185)
+            b.setFixedHeight(32)
+            b.setCursor(QCursor(Qt.PointingHandCursor))
+            b.clicked.connect(lambda _, ci=idx: self._select_stats_chart(ci))
+            self.stats_chart_buttons.append(b)
+            chart_pills_col.addWidget(b)
+        chart_pills_col.addStretch()
+        top_l.addLayout(chart_pills_col)
+
+        self.stats_chart = StatsChartWidget()
+        top_l.addWidget(self.stats_chart, stretch=1)
+
+        g_col = QFrame()
+        g_col.setFixedWidth(288)
+        g_col.setStyleSheet(f"background: transparent; border-left: 1px solid {BORDER}; padding-left: 12px;")
+        gl = QGridLayout(g_col)
+        gl.setContentsMargins(14, 0, 4, 0)
+        gl.setVerticalSpacing(8)
+        gl.setHorizontalSpacing(10)
+
+        self.lbl_gs_vals: Dict[str, QLabel] = {}
+        gs_rows = [
+            ("events", "Event"),
+            ("cases", "Case"),
+            ("activities", "Aktivitas"),
+            ("resources", "Resource"),
+            ("median", "Median durasi"),
+            ("mean", "Rata-rata durasi"),
+            ("start", "Mulai"),
+            ("end", "Selesai"),
+        ]
+        for r_idx, (key, title_k) in enumerate(gs_rows):
+            lk = QLabel(title_k)
+            lk.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+            lv = QLabel("—")
+            lv.setMinimumWidth(135)
+            lv.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            lv.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 700;")
+            gl.addWidget(lk, r_idx, 0)
+            gl.addWidget(lv, r_idx, 1)
+            self.lbl_gs_vals[key] = lv
+        top_l.addWidget(g_col)
+
+        layout.addWidget(top_box)
+
+        sub_bar = QHBoxLayout()
+        sub_bar.setSpacing(8)
+        self.btn_stats_cases = QPushButton("Cases")
+        self.btn_stats_cases.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_stats_cases.clicked.connect(lambda: self._select_stats_sub_mode("cases"))
+        sub_bar.addWidget(self.btn_stats_cases)
+
+        self.btn_stats_variants = QPushButton("Variants")
+        self.btn_stats_variants.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_stats_variants.clicked.connect(lambda: self._select_stats_sub_mode("variants"))
+        sub_bar.addWidget(self.btn_stats_variants)
+
+        sub_bar.addStretch()
+
+        self.stats_sub_search = QLineEdit()
+        self.stats_sub_search.setFixedWidth(230)
+        self.stats_sub_search.setPlaceholderText("Cari Case ID / Varian...")
+        self._stats_sub_timer = QTimer(self)
+        self._stats_sub_timer.setSingleShot(True)
+        self._stats_sub_timer.setInterval(180)
+        self._stats_sub_timer.timeout.connect(self._render_stats_sub_table)
+        self.stats_sub_search.textChanged.connect(lambda _: self._stats_sub_timer.start())
+        sub_bar.addWidget(self.stats_sub_search)
+
+        layout.addLayout(sub_bar)
+
+        self.table_stats_sub = QTableView()
+        self.table_stats_sub.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.table_stats_sub.horizontalHeader().setStretchLastSection(True)
+        self.table_stats_sub.verticalHeader().setVisible(False)
+        self.table_stats_sub.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table_stats_sub.setItemDelegateForColumn(1, InlineBarDelegate(self.table_stats_sub))
+        self.table_stats_sub.setItemDelegateForColumn(5, InlineBarDelegate(self.table_stats_sub))
+        self.table_stats_sub.doubleClicked.connect(self._on_stats_sub_double_clicked)
+        layout.addWidget(self.table_stats_sub, stretch=1)
+
+        self._update_stats_chart_buttons()
+        self._update_stats_sub_buttons()
+        return page
+
+    def _build_stats_activity_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(12)
+
+        top = QHBoxLayout()
+        self.lbl_stats_act_info = QLabel("Kelas Aktivitas")
+        self.lbl_stats_act_info.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {TEXT_PRIMARY};")
+        top.addWidget(self.lbl_stats_act_info)
+        top.addStretch()
+        self.stats_act_search = QLineEdit()
+        self.stats_act_search.setFixedWidth(240)
+        self.stats_act_search.setPlaceholderText("Cari nama aktivitas...")
+        self.stats_act_search.textChanged.connect(lambda _: self._render_stats_activity_table())
+        top.addWidget(self.stats_act_search)
+        layout.addLayout(top)
+
+        self.table_stats_acts = QTableView()
+        self.table_stats_acts.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.table_stats_acts.horizontalHeader().setStretchLastSection(True)
+        self.table_stats_acts.verticalHeader().setVisible(False)
+        self.table_stats_acts.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table_stats_acts.setItemDelegateForColumn(1, InlineBarDelegate(self.table_stats_acts))
+        layout.addWidget(self.table_stats_acts, stretch=1)
+        return page
+
+    def _build_stats_resource_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(12)
+
+        top = QHBoxLayout()
+        self.lbl_stats_res_info = QLabel("Beban Kerja Resource")
+        self.lbl_stats_res_info.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {TEXT_PRIMARY};")
+        top.addWidget(self.lbl_stats_res_info)
+        top.addStretch()
+        self.stats_res_search = QLineEdit()
+        self.stats_res_search.setFixedWidth(240)
+        self.stats_res_search.setPlaceholderText("Cari ID resource...")
+        self.stats_res_search.textChanged.connect(lambda _: self._render_stats_resource_table())
+        top.addWidget(self.stats_res_search)
+        layout.addLayout(top)
+
+        self.table_stats_res = QTableView()
+        self.table_stats_res.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.table_stats_res.horizontalHeader().setStretchLastSection(True)
+        self.table_stats_res.verticalHeader().setVisible(False)
+        self.table_stats_res.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table_stats_res.setItemDelegateForColumn(1, InlineBarDelegate(self.table_stats_res))
+        layout.addWidget(self.table_stats_res, stretch=1)
+        return page
+
+    def _build_stats_filter_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(12)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        self.btn_query_presets: Dict[str, QPushButton] = {}
+        presets = [
+            ("11.7 A", "11.7 A Total"),
+            ("11.7 B", "11.7 B Durasi"),
+            ("11.7 C", "11.7 C Accepted"),
+            ("11.7 D", "11.7 D Refused"),
+            ("11.7 E", "11.7 E Cancelled"),
+            ("11.15", "11.15 Fraud 2x"),
+            ("11.18", "11.18 Resource sama"),
+            ("11.22", "11.22 Cancel->Accept"),
+            ("custom", "+ Filter Kustom"),
+        ]
+        for code, lbl_txt in presets:
+            b = QPushButton(lbl_txt)
+            b.setFixedHeight(32)
+            b.setCursor(QCursor(Qt.PointingHandCursor))
+            b.clicked.connect(lambda _, c=code: self._select_query_preset(c))
+            self.btn_query_presets[code] = b
+            preset_row.addWidget(b)
+        preset_row.addStretch()
+        layout.addLayout(preset_row)
+
+        self.custom_filter_bar = QFrame()
+        self.custom_filter_bar.setObjectName("CustomFilterBar")
+        self.custom_filter_bar.setStyleSheet(
+            f"QFrame#CustomFilterBar {{ background-color: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 10px; }}"
+        )
+        cf_l = QHBoxLayout(self.custom_filter_bar)
+        cf_l.setContentsMargins(12, 10, 12, 10)
+        cf_l.setSpacing(10)
+
+        self.cmb_custom_rule = QComboBox()
+        self.cmb_custom_rule.addItems([
+            "Contains Activity",
+            "Endpoint Activity (Akhir Trace)",
+            "Repeated Activity (>= N kali)",
+            "Same Resource (>= N kali)",
+            "Eventually Follows (A -> B)",
+            "Performance (Durasi Hari)",
+            "Top Varian (Variation)",
+        ])
+        self.cmb_custom_rule.currentIndexChanged.connect(self._on_custom_rule_changed)
+        cf_l.addWidget(self.cmb_custom_rule)
+
+        self.cmb_custom_act_a = QComboBox()
+        self.cmb_custom_act_a.setMinimumWidth(180)
+        cf_l.addWidget(self.cmb_custom_act_a)
+
+        self.lbl_custom_arrow = QLabel("->")
+        self.lbl_custom_arrow.setStyleSheet(f"color: {TEXT_MUTED}; font-weight: 700;")
+        cf_l.addWidget(self.lbl_custom_arrow)
+
+        self.cmb_custom_act_b = QComboBox()
+        self.cmb_custom_act_b.setMinimumWidth(180)
+        cf_l.addWidget(self.cmb_custom_act_b)
+
+        self.spn_custom_min = QSpinBox()
+        self.spn_custom_min.setRange(1, 500)
+        self.spn_custom_min.setValue(2)
+        self.spn_custom_min.setPrefix("Min ")
+        self.spn_custom_min.setSuffix("x")
+        self.spn_custom_min.setStyleSheet(
+            f"background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid #CBD5E1; border-radius: 6px; padding: 4px 8px;"
+        )
+        cf_l.addWidget(self.spn_custom_min)
+
+        self.spn_perf_min = QDoubleSpinBox()
+        self.spn_perf_min.setRange(0.0, 9999.0)
+        self.spn_perf_min.setValue(0.0)
+        self.spn_perf_min.setDecimals(1)
+        self.spn_perf_min.setPrefix("Min ")
+        self.spn_perf_min.setSuffix(" hari")
+        self.spn_perf_min.setStyleSheet(
+            f"background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid #CBD5E1; border-radius: 6px; padding: 4px 8px;"
+        )
+        cf_l.addWidget(self.spn_perf_min)
+
+        self.spn_perf_max = QDoubleSpinBox()
+        self.spn_perf_max.setRange(0.0, 99999.0)
+        self.spn_perf_max.setValue(45.0)
+        self.spn_perf_max.setDecimals(1)
+        self.spn_perf_max.setPrefix("Maks ")
+        self.spn_perf_max.setSuffix(" hari")
+        self.spn_perf_max.setStyleSheet(
+            f"background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid #CBD5E1; border-radius: 6px; padding: 4px 8px;"
+        )
+        cf_l.addWidget(self.spn_perf_max)
+
+        self.chk_custom_complete = QCheckBox("Hanya complete")
+        self.chk_custom_complete.setChecked(True)
+        cf_l.addWidget(self.chk_custom_complete)
+
+        self.btn_run_custom_filter = QPushButton("Uji Filter")
+        self.btn_run_custom_filter.setStyleSheet(
+            f"QPushButton {{ background-color: {NAVY}; color: #FFFFFF; border: none; border-radius: 8px; padding: 6px 14px; font-weight: 700; }}"
+        )
+        self.btn_run_custom_filter.clicked.connect(self._run_custom_filter)
+        cf_l.addWidget(self.btn_run_custom_filter)
+        cf_l.addStretch()
+
+        self.custom_filter_bar.setVisible(False)
+        layout.addWidget(self.custom_filter_bar)
+
+        ans_card = QFrame()
+        ans_card.setObjectName("QueryAnswerCard")
+        ans_card.setStyleSheet(
+            f"QFrame#QueryAnswerCard {{ background-color: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 12px; }}"
+        )
+        ac_l = QHBoxLayout(ans_card)
+        ac_l.setContentsMargins(18, 14, 18, 14)
+        ac_l.setSpacing(20)
+
+        left_ans = QVBoxLayout()
+        left_ans.setSpacing(6)
+
+        num_row = QHBoxLayout()
+        num_row.setSpacing(10)
+        self.lbl_q_answer = QLabel("—")
+        self.lbl_q_answer.setStyleSheet(f"font-size: 32px; font-weight: 700; color: {TEXT_PRIMARY};")
+        num_row.addWidget(self.lbl_q_answer)
+
+        self.lbl_q_pct = QLabel("")
+        self.lbl_q_pct.setStyleSheet(f"font-size: 18px; font-weight: 500; color: {TEXT_MUTED};")
+        num_row.addWidget(self.lbl_q_pct)
+
+        self.lbl_q_badge = QLabel("—")
+        self.lbl_q_badge.setStyleSheet(
+            f"background-color: {BG_SURFACE_MUTED}; color: {TEXT_PRIMARY}; "
+            f"border: 1px solid {BORDER}; border-radius: 6px; padding: 3px 10px; font-size: 12px; font-weight: 600;"
+        )
+        num_row.addWidget(self.lbl_q_badge)
+
+        self.lbl_q_dur_badge = QLabel("")
+        self.lbl_q_dur_badge.setStyleSheet(
+            f"background-color: {BLUE_BG}; color: {BLUE_LINK}; "
+            f"border: 1px solid {BLUE_BORDER}; border-radius: 6px; padding: 3px 10px; font-size: 12px; font-weight: 600;"
+        )
+        self.lbl_q_dur_badge.setVisible(False)
+        num_row.addWidget(self.lbl_q_dur_badge)
+        num_row.addStretch()
+        left_ans.addLayout(num_row)
+
+        self.lbl_q_rule = QLabel("Pilih salah satu kueri di atas untuk melihat rincian.")
+        self.lbl_q_rule.setWordWrap(True)
+        self.lbl_q_rule.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {TEXT_PRIMARY};")
+        left_ans.addWidget(self.lbl_q_rule)
+
+        self.lbl_q_subnote = QLabel("")
+        self.lbl_q_subnote.setWordWrap(True)
+        self.lbl_q_subnote.setStyleSheet(f"font-size: 12px; color: {TEXT_MUTED};")
+        self.lbl_q_subnote.setVisible(False)
+        left_ans.addWidget(self.lbl_q_subnote)
+
+        ac_l.addLayout(left_ans, stretch=6)
+
+        self.corong_1115 = Corong1115Widget()
+        self.corong_1115.setVisible(False)
+        ac_l.addWidget(self.corong_1115, stretch=4)
+
+        layout.addWidget(ans_card)
+
+        excl_row = QHBoxLayout()
+        self.lbl_q_excl_notice = QLabel("")
+        self.lbl_q_excl_notice.setWordWrap(True)
+        self.lbl_q_excl_notice.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+        self.lbl_q_excl_notice.setVisible(False)
+        excl_row.addWidget(self.lbl_q_excl_notice, stretch=1)
+
+        self.chk_show_excluded = QCheckBox("Tampilkan case yang tidak lolos")
+        self.chk_show_excluded.setVisible(False)
+        self.chk_show_excluded.stateChanged.connect(lambda _: self._render_filter_query_view())
+        excl_row.addWidget(self.chk_show_excluded)
+        layout.addLayout(excl_row)
+
+        self.table_query_cases = QTableView()
+        self.table_query_cases.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.table_query_cases.horizontalHeader().setStretchLastSection(True)
+        self.table_query_cases.verticalHeader().setVisible(False)
+        self.table_query_cases.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table_query_cases.clicked.connect(
+            lambda idx: self._on_tab_table_clicked(idx, "_raw_ids_query", self.strip_query, self.selected_query_code)
+        )
+        layout.addWidget(self.table_query_cases, stretch=1)
+
+        self.strip_query = StripAlur()
+        layout.addWidget(self.strip_query)
 
         act_row = QHBoxLayout()
         act_row.setSpacing(10)
-        btn_exp = QPushButton("Buka di Case Explorer")
-        btn_exp.clicked.connect(lambda: self._open_table_selection_in_explorer(self.table_117, "_raw_ids_117"))
+        btn_exp = QPushButton("Buka di Cases")
+        btn_exp.clicked.connect(lambda: self._open_table_selection_in_explorer(self.table_query_cases, "_raw_ids_query"))
         act_row.addWidget(btn_exp)
 
-        btn_csv = QPushButton("Ekspor CSV soal ini")
-        btn_csv.clicked.connect(lambda: self._export_table_csv(self.table_117, self.selected_117_sub))
+        btn_csv = QPushButton("Ekspor CSV hasil ini")
+        btn_csv.clicked.connect(lambda: self._export_table_csv(self.table_query_cases, self.selected_query_code))
         act_row.addWidget(btn_csv)
+
+        self.btn_apply_active_filter = QPushButton("Terapkan ke Log Aktif")
+        self.btn_apply_active_filter.setStyleSheet(
+            f"QPushButton {{ background-color: {NAVY}; color: #FFFFFF; border: none; border-radius: 8px; padding: 6px 14px; font-weight: 600; }}"
+        )
+        self.btn_apply_active_filter.clicked.connect(self._apply_current_query_to_active_log)
+        act_row.addWidget(self.btn_apply_active_filter)
 
         btn_rerun = QPushButton("Jalankan ulang")
         btn_rerun.clicked.connect(self.on_rerun_all)
@@ -2995,449 +4528,661 @@ class MainWindow(QMainWindow):
         act_row.addStretch()
         layout.addLayout(act_row)
 
-        self._update_117_card_selection()
-        return widget
+        self._on_custom_rule_changed()
+        self._update_query_preset_styles()
+        return page
 
-    def _select_117_sub(self, code: str) -> None:
-        self.selected_117_sub = code
-        self._update_117_card_selection()
-        if self.bundle:
-            self._render_tab_117()
+    # ------------------------------------------------------------------
+    # STATISTICS VIEW CONTROLLERS
+    # ------------------------------------------------------------------
+    def _open_filter_workbench(self, preset: Optional[str] = None, activity_a: Optional[str] = None) -> None:
+        self._set_active_tab(2)
+        self._select_stats_view(3)
+        if preset:
+            self._select_query_preset(preset)
+        if activity_a and preset == "custom":
+            idx = self.cmb_custom_act_a.findText(activity_a)
+            if idx >= 0:
+                self.cmb_custom_act_a.setCurrentIndex(idx)
+            self._run_custom_filter()
 
-    def _update_117_card_selection(self) -> None:
-        for c, card in self.cards_117.items():
-            card.set_selected(c == self.selected_117_sub)
+    def _select_stats_view(self, idx: int) -> None:
+        self.stats_stack.setCurrentIndex(idx)
+        for i, btn in enumerate(self.stats_nav_buttons):
+            if i == idx:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {SELECTION_BG}; color: {SELECTION_TEXT}; "
+                    f"border: 1.5px solid {BLUE_LINK}; border-radius: 8px; padding: 8px 12px; "
+                    f"font-weight: 700; font-size: 13px; text-align: left; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: transparent; color: {TEXT_PRIMARY}; "
+                    f"border: 1px solid transparent; border-radius: 8px; padding: 8px 12px; "
+                    f"font-weight: 500; font-size: 13px; text-align: left; }} "
+                    f"QPushButton:hover {{ background-color: {BG_SURFACE_MUTED}; }}"
+                )
 
-    def _render_tab_117(self) -> None:
+    def _select_stats_chart(self, idx: int) -> None:
+        self.stats_chart_mode = idx
+        self._update_stats_chart_buttons()
+        self._render_stats_chart()
+
+    def _update_stats_chart_buttons(self) -> None:
+        for i, btn in enumerate(self.stats_chart_buttons):
+            if i == self.stats_chart_mode:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {NAVY}; color: #FFFFFF; border: none; "
+                    f"border-radius: 8px; padding: 5px 10px; font-weight: 700; font-size: 12px; text-align: left; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {BG_SURFACE_MUTED}; color: {TEXT_PRIMARY}; "
+                    f"border: 1px solid {BORDER}; border-radius: 8px; padding: 5px 10px; font-weight: 500; font-size: 12px; text-align: left; }} "
+                    f"QPushButton:hover {{ background-color: {SELECTION_BG}; }}"
+                )
+
+    def _select_stats_sub_mode(self, mode: str) -> None:
+        self.stats_sub_mode = mode
+        self._update_stats_sub_buttons()
+        self._render_stats_sub_table()
+
+    def _update_stats_sub_buttons(self) -> None:
+        for m, b in (("cases", self.btn_stats_cases), ("variants", self.btn_stats_variants)):
+            if self.stats_sub_mode == m:
+                b.setStyleSheet(
+                    f"QPushButton {{ background-color: {NAVY}; color: #FFFFFF; border: 1px solid {NAVY}; "
+                    f"border-radius: 8px; padding: 5px 16px; font-weight: 700; font-size: 13px; }}"
+                )
+            else:
+                b.setStyleSheet(
+                    f"QPushButton {{ background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER}; "
+                    f"border-radius: 8px; padding: 5px 16px; font-weight: 500; font-size: 13px; }}"
+                )
+
+    def _render_tab_statistics(self) -> None:
         b = self.bundle
         if not b:
             return
         p = self.f02_precision
         ov = b.overview
 
-        # Update 5 cards
-        self.cards_117["11.7 A"].set_content(fmt_int(b.ex117.sub_a.case_count))
-        self.cards_117["11.7 B"].set_content(f"{fmt_num(b.ex117.sub_b.mean_duration_days, p)} hari")
-        self.cards_117["11.7 C"].set_content(
-            fmt_int(b.ex117.sub_c.case_count),
-            f"{fmt_num(b.ex117.sub_c.case_percentage, p)}%",
-            label=f"Berhasil (rata-rata {fmt_num(b.ex117.sub_c.mean_duration_days, p)} hari)",
-        )
-        self.cards_117["11.7 D"].set_content(
-            fmt_int(b.ex117.sub_d.case_count),
-            f"{fmt_num(b.ex117.sub_d.case_percentage, p)}%",
-            label=f"Tidak berhasil (rata-rata {fmt_num(b.ex117.sub_d.mean_duration_days, p)} hari)",
-        )
-        self.cards_117["11.7 E"].set_content(
-            fmt_int(b.ex117.sub_e.case_count),
-            f"{fmt_num(b.ex117.sub_e.case_percentage, p)}%",
-            label=f"Dibatalkan (rata-rata {fmt_num(b.ex117.sub_e.mean_duration_days, p)} hari)",
-        )
+        self.lbl_gs_vals["events"].setText(fmt_int(ov.total_events))
+        self.lbl_gs_vals["cases"].setText(fmt_int(ov.total_cases))
+        self.lbl_gs_vals["activities"].setText(fmt_int(ov.unique_activities))
+        self.lbl_gs_vals["resources"].setText(fmt_int(ov.unique_resources))
+        self.lbl_gs_vals["median"].setText(f"{fmt_num(ov.median_cycle_time_days, p)} hari")
+        self.lbl_gs_vals["mean"].setText(f"{fmt_num(ov.mean_cycle_time_days, p)} hari")
+        self.lbl_gs_vals["start"].setText(format_timestamp_compact(str(ov.log_start_time)))
+        self.lbl_gs_vals["end"].setText(format_timestamp_compact(str(ov.log_end_time)))
 
-        # Overlap C & D + 11.7 E note (Section 3d)
-        ov_ids = b.ex117.overlap_c_and_d_case_ids
-        if b.ex117.overlap_c_and_d_count > 0:
-            ex_txt = ", ".join(format_case_id_middle(x, 40) for x in ov_ids[:2])
-            if len(ov_ids) > 2:
-                ex_txt += ", ..."
-            cd_note = f"{fmt_int(b.ex117.overlap_c_and_d_count)} case masuk C dan D ({ex_txt})"
+        n_var = b.variants.total_variants if b.variants else 0
+        self.btn_stats_cases.setText(f"Cases ({fmt_int(ov.total_cases)})")
+        self.btn_stats_variants.setText(f"Variants ({fmt_int(n_var)})")
+
+        self._render_stats_chart()
+        self._render_stats_sub_table()
+        self._render_stats_activity_table()
+        self._render_stats_resource_table()
+        self._populate_custom_filter_activities()
+        self._render_filter_query_view()
+
+    def _render_stats_chart(self) -> None:
+        b = self.bundle
+        if not b or not b.timeline_stats:
+            return
+        tl = b.timeline_stats
+        mode = self.stats_chart_mode
+        if mode == 0:
+            self.stats_chart.set_series("Event dari waktu ke waktu", "Event", tl.time_labels, tl.events_over_time)
+        elif mode == 1:
+            self.stats_chart.set_series("Case aktif per waktu", "Case aktif", tl.time_labels, tl.active_cases_over_time)
+        elif mode == 2:
+            self.stats_chart.set_series("Distribusi Top 20 Varian Case", "Case", tl.variant_curve_labels, tl.variant_curve_counts)
+        elif mode == 3:
+            self.stats_chart.set_series("Distribusi Jumlah Event per Case", "Case", tl.events_per_case_labels, tl.events_per_case_counts)
+        elif mode == 4:
+            self.stats_chart.set_series("Distribusi Durasi Case (hari)", "Case", tl.duration_labels, tl.duration_counts)
         else:
-            cd_note = "0 case masuk C dan D"
+            self.stats_chart.set_series("Utilisasi Top 15 Resource", "Event", tl.resource_top_labels, tl.resource_top_counts)
 
-        e_note = (
-            f"11.7 E: {fmt_int(b.ex117.sub_e.case_count)} dari {fmt_int(b.ex117.contains_cancelled_anywhere_count)} "
-            f"case yang memuat O_Cancelled"
+    def _render_stats_sub_table(self) -> None:
+        b = self.bundle
+        if not b:
+            return
+        p = self.f02_precision
+        q = self.stats_sub_search.text().strip().lower()
+
+        if self.stats_sub_mode == "cases":
+            df = b.overview.case_table
+            if q and not df.empty:
+                df = df[df["case_id"].astype(str).str.lower().str.contains(q, regex=False, na=False)]
+            cids = df["case_id"].astype(str).tolist() if not df.empty else []
+            ev_arr = df["event_count"].to_numpy() if not df.empty else np.array([])
+            max_ev = max(int(np.max(ev_arr)), 1) if len(ev_arr) > 0 else 1
+            ev_ratios = (ev_arr / max_ev).tolist() if len(ev_arr) > 0 else []
+
+            var_map = b.variants.case_variant_map if b.variants else {}
+            var_col = [var_map.get(c, "—") for c in cids]
+            starts = [format_timestamp_compact(str(x)) for x in df["start_timestamp"].tolist()] if not df.empty else []
+            ends = [format_timestamp_compact(str(x)) for x in df["end_timestamp"].tolist()] if not df.empty else []
+            dur_arr = df["duration_days"].to_numpy() if not df.empty else np.array([])
+            max_dur = max(float(np.max(dur_arr)), 1e-6) if len(dur_arr) > 0 else 1.0
+            dur_ratios = (dur_arr / max_dur).tolist() if len(dur_arr) > 0 else []
+
+            self._stats_sub_raw_cids = cids
+            model = BarColumnTableModel(
+                ["Case ID", "Event", "Varian", "Mulai", "Selesai", "Durasi"],
+                [cids, ev_arr, var_col, starts, ends, dur_arr],
+                ratios_by_col={1: ev_ratios, 5: dur_ratios},
+                formatters=[
+                    None,
+                    lambda v: fmt_int(int(v)),
+                    None,
+                    None,
+                    None,
+                    lambda v: f"{fmt_num(float(v), p)} hari",
+                ],
+                tooltips_col0=cids,
+                parent=self,
+            )
+            self.table_stats_sub.setModel(model)
+            hh = self.table_stats_sub.horizontalHeader()
+            hh.setSectionResizeMode(QHeaderView.Interactive)
+            self.table_stats_sub.setColumnWidth(0, 200)
+            self.table_stats_sub.setColumnWidth(1, 150)
+            self.table_stats_sub.setColumnWidth(2, 110)
+            self.table_stats_sub.setColumnWidth(3, 140)
+            self.table_stats_sub.setColumnWidth(4, 140)
+            hh.setSectionResizeMode(5, QHeaderView.Stretch)
+        else:
+            vdf = b.variants.variants_df if b.variants else pd.DataFrame()
+            if q and not vdf.empty:
+                mask = (
+                    vdf["variant_name"].astype(str).str.lower().str.contains(q, regex=False, na=False)
+                    | vdf["trace_signature"].astype(str).str.lower().str.contains(q, regex=False, na=False)
+                )
+                vdf = vdf[mask]
+            vnames = vdf["variant_name"].astype(str).tolist() if not vdf.empty else []
+            cnt_arr = vdf["case_count"].to_numpy() if not vdf.empty else np.array([])
+            max_cnt = max(int(np.max(cnt_arr)), 1) if len(cnt_arr) > 0 else 1
+            cnt_ratios = (cnt_arr / max_cnt).tolist() if len(cnt_arr) > 0 else []
+            pcts = vdf["percentage"].to_numpy() if not vdf.empty else np.array([])
+            ev_means = vdf["mean_events"].to_numpy() if not vdf.empty else np.array([])
+            dur_means = vdf["mean_duration_days"].to_numpy() if not vdf.empty else np.array([])
+            sigs = vdf["trace_signature"].astype(str).tolist() if not vdf.empty else []
+
+            self._stats_sub_raw_variants = vnames
+            model = BarColumnTableModel(
+                ["Varian", "Jumlah Case", "% Log", "Rata-rata Event", "Rata-rata Durasi", "Alur Aktivitas"],
+                [vnames, cnt_arr, pcts, ev_means, dur_means, sigs],
+                ratios_by_col={1: cnt_ratios},
+                formatters=[
+                    None,
+                    lambda v: fmt_int(int(v)),
+                    lambda v: f"{fmt_num(float(v), p)}%",
+                    lambda v: f"{fmt_num(float(v), 1)} ev",
+                    lambda v: f"{fmt_num(float(v), p)} hari",
+                    None,
+                ],
+                tooltips_col0=sigs,
+                parent=self,
+            )
+            self.table_stats_sub.setModel(model)
+            hh = self.table_stats_sub.horizontalHeader()
+            hh.setSectionResizeMode(QHeaderView.Interactive)
+            self.table_stats_sub.setColumnWidth(0, 110)
+            self.table_stats_sub.setColumnWidth(1, 150)
+            self.table_stats_sub.setColumnWidth(2, 85)
+            self.table_stats_sub.setColumnWidth(3, 120)
+            self.table_stats_sub.setColumnWidth(4, 130)
+            hh.setSectionResizeMode(5, QHeaderView.Stretch)
+
+    def _on_stats_sub_double_clicked(self, idx: QModelIndex) -> None:
+        if not idx.isValid():
+            return
+        r = idx.row()
+        if self.stats_sub_mode == "cases":
+            cids = getattr(self, "_stats_sub_raw_cids", [])
+            if 0 <= r < len(cids):
+                self._select_case_in_explorer(cids[r])
+        else:
+            vnames = getattr(self, "_stats_sub_raw_variants", [])
+            if 0 <= r < len(vnames):
+                self._open_variant_in_cases(vnames[r])
+
+    def _render_stats_activity_table(self) -> None:
+        b = self.bundle
+        if not b:
+            return
+        p = self.f02_precision
+        df = b.overview.activity_table
+        q = self.stats_act_search.text().strip().lower()
+        if q and not df.empty:
+            df = df[df["activity"].astype(str).str.lower().str.contains(q, regex=False, na=False)]
+        self.lbl_stats_act_info.setText(f"Kelas Aktivitas ({len(df)} aktivitas ditampilkan)")
+
+        acts = df["activity"].astype(str).tolist() if not df.empty else []
+        evs = df["event_count"].to_numpy() if not df.empty else np.array([])
+        max_ev = max(int(np.max(evs)), 1) if len(evs) > 0 else 1
+        ratios = (evs / max_ev).tolist() if len(evs) > 0 else []
+        comps = df["complete_event_count"].to_numpy() if not df.empty else np.array([])
+        epcts = df["event_pct"].to_numpy() if not df.empty else np.array([])
+        cases = df["case_count"].to_numpy() if not df.empty else np.array([])
+        cpcts = df["case_pct"].to_numpy() if not df.empty else np.array([])
+
+        model = BarColumnTableModel(
+            ["Aktivitas", "Jml Event", "Event Complete", "% Event", "Jml Case", "% Case"],
+            [acts, evs, comps, epcts, cases, cpcts],
+            ratios_by_col={1: ratios},
+            formatters=[
+                None,
+                lambda v: fmt_int(int(v)),
+                lambda v: fmt_int(int(v)),
+                lambda v: f"{fmt_num(float(v), p)}%",
+                lambda v: fmt_int(int(v)),
+                lambda v: f"{fmt_num(float(v), p)}%",
+            ],
+            tooltips_col0=acts,
+            parent=self,
         )
-        self.lbl_117_notes.setText(f"{cd_note}.   {e_note}.")
+        self.table_stats_acts.setModel(model)
+        hh = self.table_stats_acts.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.Interactive)
+        self.table_stats_acts.setColumnWidth(0, 240)
+        self.table_stats_acts.setColumnWidth(1, 180)
+        self.table_stats_acts.setColumnWidth(2, 130)
+        self.table_stats_acts.setColumnWidth(3, 100)
+        self.table_stats_acts.setColumnWidth(4, 110)
+        hh.setSectionResizeMode(5, QHeaderView.Stretch)
 
-        # Render selected sub-question table (Virtual zero-copy model — all rows, <5ms)
-        code = self.selected_117_sub
-        self.lbl_117_dur_badge.setVisible(False)
+    def _render_stats_resource_table(self) -> None:
+        b = self.bundle
+        if not b or not b.resource_stats:
+            return
+        p = self.f02_precision
+        rs = b.resource_stats
+        df = rs.resource_df
+        q = self.stats_res_search.text().strip().lower()
+        if q and not df.empty:
+            df = df[df["resource"].astype(str).str.lower().str.contains(q, regex=False, na=False)]
+        self.lbl_stats_res_info.setText(
+            f"Resource ({fmt_int(rs.total_valid_resources)} resource valid, "
+            f"{fmt_int(rs.missing_resource_events)} event tanpa resource)"
+        )
+
+        res_ids = df["resource"].astype(str).tolist() if not df.empty else []
+        evs = df["event_count"].to_numpy() if not df.empty else np.array([])
+        max_ev = max(int(np.max(evs)), 1) if len(evs) > 0 else 1
+        ratios = (evs / max_ev).tolist() if len(evs) > 0 else []
+        comps = df["complete_event_count"].to_numpy() if not df.empty else np.array([])
+        pcts = df["percentage"].to_numpy() if not df.empty else np.array([])
+        cases = df["case_count"].to_numpy() if not df.empty else np.array([])
+        tops = df["top_activity"].astype(str).tolist() if not df.empty else []
+
+        model = BarColumnTableModel(
+            ["Resource", "Jml Event", "Event Complete", "% Event Valid", "Jml Case", "Aktivitas Dominan"],
+            [res_ids, evs, comps, pcts, cases, tops],
+            ratios_by_col={1: ratios},
+            formatters=[
+                None,
+                lambda v: fmt_int(int(v)),
+                lambda v: fmt_int(int(v)),
+                lambda v: f"{fmt_num(float(v), p)}%",
+                lambda v: fmt_int(int(v)),
+                None,
+            ],
+            tooltips_col0=res_ids,
+            parent=self,
+        )
+        self.table_stats_res.setModel(model)
+        hh = self.table_stats_res.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.Interactive)
+        self.table_stats_res.setColumnWidth(0, 160)
+        self.table_stats_res.setColumnWidth(1, 180)
+        self.table_stats_res.setColumnWidth(2, 130)
+        self.table_stats_res.setColumnWidth(3, 115)
+        self.table_stats_res.setColumnWidth(4, 100)
+        hh.setSectionResizeMode(5, QHeaderView.Stretch)
+
+    # ------------------------------------------------------------------
+    # STATISTICS -> FILTER & KUERI WORKBENCH (BAB 11 + DISCO FILTERS)
+    # ------------------------------------------------------------------
+    def _populate_custom_filter_activities(self) -> None:
+        b = self.bundle
+        if not b:
+            return
+        acts = b.overview.activity_table["activity"].astype(str).tolist()
+        for cmb in (self.cmb_custom_act_a, self.cmb_custom_act_b):
+            curr = cmb.currentText()
+            cmb.blockSignals(True)
+            cmb.clear()
+            cmb.addItems(acts)
+            if curr in acts:
+                cmb.setCurrentText(curr)
+            cmb.blockSignals(False)
+        if "O_Cancelled" in acts and not self.cmb_custom_act_a.currentText():
+            self.cmb_custom_act_a.setCurrentText("O_Cancelled")
+        if "O_Accepted" in acts:
+            self.cmb_custom_act_b.setCurrentText("O_Accepted")
+
+    def _on_custom_rule_changed(self) -> None:
+        idx = self.cmb_custom_rule.currentIndex()
+        is_seq = idx == 4
+        is_perf = idx == 5
+        is_var = idx == 6
+        is_rep = idx in (2, 3, 6)
+        self.cmb_custom_act_a.setVisible(not (is_perf or is_var))
+        self.lbl_custom_arrow.setVisible(is_seq)
+        self.cmb_custom_act_b.setVisible(is_seq)
+        self.spn_custom_min.setVisible(is_rep)
+        if is_var:
+            self.spn_custom_min.setPrefix("Top ")
+            self.spn_custom_min.setSuffix(" varian")
+        else:
+            self.spn_custom_min.setPrefix("Min ")
+            self.spn_custom_min.setSuffix("x")
+        self.spn_perf_min.setVisible(is_perf)
+        self.spn_perf_max.setVisible(is_perf)
+        self.chk_custom_complete.setVisible(idx in (0, 2, 3))
+
+    def _select_query_preset(self, code: str) -> None:
+        self.selected_query_code = code
+        self._update_query_preset_styles()
+        self.custom_filter_bar.setVisible(code == "custom")
+        if code == "custom" and self._custom_filter_result is None and self.bundle is not None:
+            self._run_custom_filter()
+        else:
+            self._render_filter_query_view()
+
+    def _update_query_preset_styles(self) -> None:
+        for c, b in self.btn_query_presets.items():
+            if c == self.selected_query_code:
+                b.setStyleSheet(
+                    f"QPushButton {{ background-color: {NAVY}; color: #FFFFFF; border: 1px solid {NAVY}; "
+                    f"border-radius: 8px; padding: 4px 12px; font-weight: 700; font-size: 12px; }}"
+                )
+            else:
+                b.setStyleSheet(
+                    f"QPushButton {{ background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER}; "
+                    f"border-radius: 8px; padding: 4px 12px; font-weight: 500; font-size: 12px; }} "
+                    f"QPushButton:hover {{ background-color: {SELECTION_BG}; }}"
+                )
+
+    def _run_custom_filter(self) -> None:
+        b = self.bundle
+        if not b:
+            return
+        rule_keys = [
+            "contains", "endpoint", "repeated_complete", "same_resource",
+            "eventually_follows", "performance", "top_variants",
+        ]
+        r_type = rule_keys[self.cmb_custom_rule.currentIndex()]
+        self._custom_filter_result = evaluate_custom_filter(
+            b.context,
+            rule_type=r_type,
+            activity_a=self.cmb_custom_act_a.currentText(),
+            activity_b=self.cmb_custom_act_b.currentText(),
+            min_count=int(self.spn_custom_min.value()),
+            complete_only=self.chk_custom_complete.isChecked(),
+            min_days=float(self.spn_perf_min.value()),
+            max_days=float(self.spn_perf_max.value()),
+            variants_res=b.variants,
+        )
+        self._render_filter_query_view()
+
+    def _apply_current_query_to_active_log(self) -> None:
+        b = self.bundle
+        if not b:
+            return
+        ids = getattr(self, "_raw_ids_query", [])
+        if not ids:
+            QMessageBox.information(self, "Filter Kosong", "Tidak ada case cocok untuk diterapkan sebagai subset aktif.")
+            return
+        self._apply_case_subset_filter(ids, self.lbl_q_rule.text())
+
+    def _apply_case_subset_filter(self, case_ids: List[str], desc: str) -> None:
+        if not self.bundle or not case_ids:
+            return
+        filtered_ctx = build_filtered_context(self.bundle.context, case_ids, label=desc)
+        self._is_filtered_run = True
+        self.active_filter_desc = desc
+        self._reset_discovery_state("Log aktif disaring. Jalankan Process Discovery untuk menganalisis subset.")
+        self.start_analysis(
+            self.bundle.report.file_path,
+            existing_context=filtered_ctx,
+            keep_original_bundle=True,
+        )
+
+    def _reset_active_log_filter(self) -> None:
+        if self._original_bundle is None:
+            return
+        self._is_filtered_run = False
+        self.active_filter_desc = ""
+        self.filter_banner.setVisible(False)
+        self._reset_discovery_state("Kembali ke log penuh. Jalankan Process Discovery jika diperlukan.")
+        self._on_analysis_finished(self._original_bundle)
+
+    def _render_filter_query_view(self) -> None:
+        b = self.bundle
+        if not b:
+            return
+        p = self.f02_precision
+        ov = b.overview
+        total = ov.total_cases
+        code = self.selected_query_code
+
+        self.corong_1115.setVisible(code in ("11.15", "11.18"))
+        self.chk_show_excluded.setVisible(code in ("11.15", "11.18"))
+        self.lbl_q_excl_notice.setVisible(False)
+        self.lbl_q_subnote.setVisible(False)
+        self.lbl_q_dur_badge.setVisible(False)
+
+        raw_ids: List[str] = []
         headers: List[str] = ["Case", "Durasi", "Status"]
+        use_virtual = True
         columns: List[Sequence[Any]] = [[], [], []]
         formatters: List[Optional[Callable[[Any], str]]] = [None, lambda v: f"{fmt_num(float(v), p)} hari", None]
-        raw_ids: List[str] = []
+        rows_simple: List[List[Any]] = []
+        tooltips_simple: Dict[Tuple[int, int], str] = {}
 
         if code == "11.7 A":
-            self.lbl_117_rule.setText("11.7 A: Hitung seluruh unique case/trace dari keseluruhan event log aktif")
+            self.lbl_q_answer.setText(f"{fmt_int(b.ex117.sub_a.case_count)} case")
+            self.lbl_q_pct.setText("100,00%")
+            self.lbl_q_badge.setText(f"{fmt_int(total)} dari {fmt_int(total)} case")
+            self.lbl_q_rule.setText("11.7 A: Hitung seluruh unique case/trace dari keseluruhan event log aktif.")
             headers = ["Case", "Jml Event", "Durasi"]
             df_src = ov.case_table.sort_values(by="duration_days", ascending=False)
             raw_ids = df_src["case_id"].astype(str).tolist()
             columns = [raw_ids, df_src["event_count"].to_numpy(), df_src["duration_days"].to_numpy()]
             formatters = [None, lambda v: f"{fmt_int(int(v))} event", lambda v: f"{fmt_num(float(v), p)} hari"]
+
         elif code == "11.7 B":
             dur = b.ex117.sub_b.mean_duration_days
-            self.lbl_117_rule.setText("11.7 B: Rata-rata cycle time seluruh case (event terakhir - event pertama)")
-            self.lbl_117_dur_badge.setText(f"Rata-rata {fmt_num(dur, p)} hari ({fmt_num(b.ex117.sub_b.mean_duration_hours, p)} jam)")
-            self.lbl_117_dur_badge.setVisible(True)
+            self.lbl_q_answer.setText(f"{fmt_num(dur, p)} hari")
+            self.lbl_q_pct.setText(f"({fmt_num(b.ex117.sub_b.mean_duration_hours, p)} jam)")
+            self.lbl_q_badge.setText(f"Median {fmt_num(ov.median_cycle_time_days, p)} hari")
+            self.lbl_q_dur_badge.setText(f"{fmt_int(total)} case aktif")
+            self.lbl_q_dur_badge.setVisible(True)
+            self.lbl_q_rule.setText("11.7 B: Rata-rata cycle time seluruh case (timestamp event terakhir dikurangi event pertama).")
             headers = ["Case", "Durasi", "Event Terakhir"]
             df_src = ov.case_table
             raw_ids = df_src["case_id"].astype(str).tolist()
             columns = [raw_ids, df_src["duration_days"].to_numpy(), df_src["last_activity"].astype(str).tolist()]
-        elif code == "11.7 C":
-            sub = b.ex117.sub_c
-            self.lbl_117_rule.setText("11.7 C: Case memuat setidaknya satu event O_Accepted (dihitung 1x per case)")
-            self.lbl_117_dur_badge.setText(f"Rata-rata {fmt_num(sub.mean_duration_days, p)} hari")
-            self.lbl_117_dur_badge.setVisible(True)
+
+        elif code in ("11.7 C", "11.7 D", "11.7 E"):
+            sub = b.ex117.sub_c if code == "11.7 C" else (b.ex117.sub_d if code == "11.7 D" else b.ex117.sub_e)
+            self.lbl_q_answer.setText(f"{fmt_int(sub.case_count)} case")
+            self.lbl_q_pct.setText(f"{fmt_num(sub.case_percentage, p)}%")
+            self.lbl_q_badge.setText(f"{fmt_int(sub.case_count)} dari {fmt_int(total)} case")
+            self.lbl_q_dur_badge.setText(f"Rata-rata {fmt_num(sub.mean_duration_days, p)} hari")
+            self.lbl_q_dur_badge.setVisible(True)
+
+            if code == "11.7 C":
+                self.lbl_q_rule.setText("11.7 C: Contains Filter — case memuat setidaknya satu event O_Accepted (dihitung 1x per case).")
+            elif code == "11.7 D":
+                self.lbl_q_rule.setText("11.7 D: Contains Filter — case memuat setidaknya satu event O_Refused (tidak saling eksklusif dengan C).")
+            else:
+                self.lbl_q_rule.setText("11.7 E: Endpoint Filter — event TERAKHIR pada trace adalah O_Cancelled.")
+
+            ov_ids = b.ex117.overlap_c_and_d_case_ids
+            cd_txt = f"Overlap C dan D: {fmt_int(b.ex117.overlap_c_and_d_count)} case"
+            if ov_ids:
+                cd_txt += f" ({', '.join(format_case_id_middle(x, 28) for x in ov_ids[:2])})"
+            self.lbl_q_subnote.setText(
+                f"{cd_txt}.   11.7 E: {fmt_int(b.ex117.sub_e.case_count)} dari "
+                f"{fmt_int(b.ex117.contains_cancelled_anywhere_count)} case memuat O_Cancelled."
+            )
+            self.lbl_q_subnote.setVisible(True)
+
             headers = ["Case", "Durasi", "Berakhir di"]
             df_src = sub.case_df
             raw_ids = df_src["case_id"].astype(str).tolist()
-            columns = [raw_ids, df_src["duration_days"].to_numpy(), df_src["last_activity"].astype(str).tolist()]
-        elif code == "11.7 D":
-            sub = b.ex117.sub_d
-            self.lbl_117_rule.setText("11.7 D: Case memuat setidaknya satu event O_Refused (tidak saling eksklusif)")
-            self.lbl_117_dur_badge.setText(f"Rata-rata {fmt_num(sub.mean_duration_days, p)} hari")
-            self.lbl_117_dur_badge.setVisible(True)
-            headers = ["Case", "Durasi", "Berakhir di"]
-            df_src = sub.case_df
-            raw_ids = df_src["case_id"].astype(str).tolist()
-            columns = [raw_ids, df_src["duration_days"].to_numpy(), df_src["last_activity"].astype(str).tolist()]
-        elif code == "11.7 E":
-            sub = b.ex117.sub_e
-            self.lbl_117_rule.setText("11.7 E: Event TERAKHIR pada trace adalah O_Cancelled (Endpoint filter)")
-            self.lbl_117_dur_badge.setText(f"Rata-rata {fmt_num(sub.mean_duration_days, p)} hari")
-            self.lbl_117_dur_badge.setVisible(True)
-            headers = ["Case", "Durasi", "Berakhir di"]
-            df_src = sub.case_df
-            raw_ids = df_src["case_id"].astype(str).tolist()
-            columns = [raw_ids, df_src["duration_days"].to_numpy(), ["O_Cancelled"] * len(raw_ids)]
+            last_col = ["O_Cancelled"] * len(raw_ids) if code == "11.7 E" else df_src["last_activity"].astype(str).tolist()
+            columns = [raw_ids, df_src["duration_days"].to_numpy(), last_col]
 
-        self._raw_ids_117 = raw_ids
-        model = VirtualColumnTableModel(
-            headers,
-            columns,
-            formatters=formatters,
-            tooltips_col0=raw_ids,
-            parent=self,
-        )
-        self.table_117.setModel(model)
-        hh = self.table_117.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.Interactive)
-        hh.setSectionResizeMode(1, QHeaderView.Interactive)
-        hh.setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table_117.setColumnWidth(0, 260)
-        self.table_117.setColumnWidth(1, 140)
+        elif code in ("11.15", "11.18"):
+            r15 = b.ex1115
+            r18 = b.ex1118
+            self.corong_1115.set_values(total, r15.matching_case_count, r18.matching_case_count, dec=p)
+            use_virtual = False
 
-        if raw_ids:
-            self.table_117.selectRow(0)
-            self._update_evidence_strip(self.strip_117, raw_ids[0], code)
-        else:
-            self.strip_117.set_trace("", [], [])
-
-    # ------------------------------------------------------------------
-    # TAB 3: EXERCISE 11.15 & 11.18
-    # ------------------------------------------------------------------
-    def _create_tab_1115_1118(self) -> QWidget:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(14)
-
-        # Top row: 2 Answer Cards on left + Corong 11.15 -> 11.18 on right
-        top_row = QHBoxLayout()
-        top_row.setSpacing(24)
-
-        cards_col = QHBoxLayout()
-        cards_col.setSpacing(12)
-        self.card_1115 = KartuAngka(code="11.15", value="—", label="Fraud 2x", height=104)
-        self.card_1118 = KartuAngka(code="11.18", value="—", label="Resource sama", height=104)
-        self.card_1115.clicked.connect(lambda: self._select_1518_sub("11.15"))
-        self.card_1118.clicked.connect(lambda: self._select_1518_sub("11.18"))
-        cards_col.addWidget(self.card_1115)
-        cards_col.addWidget(self.card_1118)
-        top_row.addLayout(cards_col, stretch=5)
-
-        self.corong_1115 = Corong1115Widget()
-        top_row.addWidget(self.corong_1115, stretch=5)
-        layout.addLayout(top_row)
-
-        h_div = QFrame()
-        h_div.setFixedHeight(1)
-        h_div.setStyleSheet(f"background-color: {BORDER}; border: none;")
-        layout.addWidget(h_div)
-
-        # Rule + Toggle "Tampilkan case yang tidak lolos"
-        ctrl_row = QHBoxLayout()
-        ctrl_row.setSpacing(12)
-        self.lbl_1518_rule = QLabel("11.15: W_Assess Potential Fraud selesai (complete) minimal 2 kali")
-        self.lbl_1518_rule.setStyleSheet(f"background: transparent; border: none; font-size: 14px; font-weight: 600; color: {TEXT_PRIMARY};")
-        ctrl_row.addWidget(self.lbl_1518_rule)
-        ctrl_row.addStretch()
-
-        self.chk_show_excluded_1518 = QCheckBox("Tampilkan case yang tidak lolos")
-        self.chk_show_excluded_1518.setStyleSheet(f"font-size: 13px; color: {TEXT_PRIMARY}; font-weight: 500;")
-        self.chk_show_excluded_1518.stateChanged.connect(lambda _: self._render_tab_1518())
-        ctrl_row.addWidget(self.chk_show_excluded_1518)
-        layout.addLayout(ctrl_row)
-
-        self.lbl_1518_notice = QLabel("")
-        self.lbl_1518_notice.setStyleSheet(f"background: transparent; border: none; font-size: 13px; color: {TEXT_MUTED};")
-        self.lbl_1518_notice.setVisible(False)
-        layout.addWidget(self.lbl_1518_notice)
-
-        self.table_1518 = QTableView()
-        self.table_1518.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.table_1518.horizontalHeader().setStretchLastSection(True)
-        self.table_1518.verticalHeader().setVisible(False)
-        self.table_1518.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table_1518.clicked.connect(lambda idx: self._on_tab_table_clicked(idx, "_raw_ids_1518", self.strip_1518, self.selected_1518_sub))
-        layout.addWidget(self.table_1518, stretch=1)
-
-        self.strip_1518 = StripAlur()
-        layout.addWidget(self.strip_1518)
-
-        act_row = QHBoxLayout()
-        act_row.setSpacing(10)
-        btn_exp = QPushButton("Buka di Case Explorer")
-        btn_exp.clicked.connect(lambda: self._open_table_selection_in_explorer(self.table_1518, "_raw_ids_1518"))
-        act_row.addWidget(btn_exp)
-
-        btn_csv = QPushButton("Ekspor CSV soal ini")
-        btn_csv.clicked.connect(lambda: self._export_table_csv(self.table_1518, self.selected_1518_sub))
-        act_row.addWidget(btn_csv)
-
-        btn_rerun = QPushButton("Jalankan ulang")
-        btn_rerun.clicked.connect(self.on_rerun_all)
-        act_row.addWidget(btn_rerun)
-        act_row.addStretch()
-        layout.addLayout(act_row)
-
-        self._update_1518_card_selection()
-        return widget
-
-    def _select_1518_sub(self, code: str) -> None:
-        self.selected_1518_sub = code
-        self._update_1518_card_selection()
-        if self.bundle:
-            self._render_tab_1518()
-
-    def _update_1518_card_selection(self) -> None:
-        self.card_1115.set_selected(self.selected_1518_sub == "11.15")
-        self.card_1118.set_selected(self.selected_1518_sub == "11.18")
-
-    def _render_tab_1518(self) -> None:
-        b = self.bundle
-        if not b:
-            return
-        p = self.f02_precision
-        ov = b.overview
-        r15 = b.ex1115
-        r18 = b.ex1118
-
-        self.card_1115.set_content(fmt_int(r15.matching_case_count), f"{fmt_num(r15.matching_percentage, p)}%")
-        self.card_1118.set_content(fmt_int(r18.matching_case_count), f"{fmt_num(r18.matching_percentage, p)}%")
-        self.corong_1115.set_values(ov.total_cases, r15.matching_case_count, r18.matching_case_count, dec=p)
-
-        self.lbl_1518_notice.setVisible(False)
-        rows: List[List[Any]] = []
-        raw_ids: List[str] = []
-        tooltips: Dict[Tuple[int, int], str] = {}
-        code = self.selected_1518_sub
-
-        if code == "11.15":
-            self.lbl_1518_rule.setText("11.15: W_Assess Potential Fraud selesai (complete) minimal 2 kali")
-            if self.chk_show_excluded_1518.isChecked():
-                self.lbl_1518_notice.setText(
-                    f"Menampilkan {fmt_int(r15.excluded_by_lifecycle_count)} case yang memiliki >= 2 event W_Assess "
-                    f"di seluruh lifecycle tetapi < 2 berstatus complete (tereliminasi filter complete-only)."
-                )
-                self.lbl_1518_notice.setVisible(True)
-                headers = ["Case (Tidak Lolos)", "Complete / Total", "Alasan Ditolak"]
-                excl_df = r15.excluded_summary_df
-                if not excl_df.empty:
-                    for idx_r, r in enumerate(excl_df.head(200).itertuples(index=False)):
+            if code == "11.15":
+                self.lbl_q_answer.setText(f"{fmt_int(r15.matching_case_count)} case")
+                self.lbl_q_pct.setText(f"{fmt_num(r15.matching_percentage, p)}%")
+                self.lbl_q_badge.setText(f"{fmt_int(r15.matching_case_count)} dari {fmt_int(total)} case")
+                self.lbl_q_rule.setText("11.15: W_Assess Potential Fraud selesai (status complete) minimal 2 kali dalam satu case.")
+                if self.chk_show_excluded.isChecked():
+                    self.lbl_q_excl_notice.setText(
+                        f"Menampilkan {fmt_int(r15.excluded_by_lifecycle_count)} case yang memiliki >= 2 event W_Assess "
+                        f"di seluruh lifecycle tetapi < 2 berstatus complete (tereliminasi aturan complete-only)."
+                    )
+                    self.lbl_q_excl_notice.setVisible(True)
+                    headers = ["Case (Tidak Lolos)", "Complete / Total", "Alasan Ditolak"]
+                    excl_df = r15.excluded_summary_df
+                    if not excl_df.empty:
+                        for idx_r, r in enumerate(excl_df.head(200).itertuples(index=False)):
+                            cid = str(r.case_id)
+                            raw_ids.append(cid)
+                            tooltips_simple[(idx_r, 0)] = cid
+                            rows_simple.append([
+                                format_case_id_middle(cid),
+                                f"{int(r.complete_occurrences)}x / {int(r.all_lifecycle_occurrences)}x",
+                                "Ditolak: < 2 complete",
+                            ])
+                else:
+                    headers = ["Case", "Jumlah complete", "Resource sama"]
+                    same_res_cids = set(r18.case_resource_summary_df["case_id"].astype(str)) if not r18.case_resource_summary_df.empty else set()
+                    for idx_r, r in enumerate(r15.case_summary_df.itertuples(index=False)):
                         cid = str(r.case_id)
                         raw_ids.append(cid)
-                        tooltips[(idx_r, 0)] = cid
-                        rows.append([
-                            format_case_id_middle(cid),
-                            f"{int(r.complete_occurrences)}x / {int(r.all_lifecycle_occurrences)}x",
-                            "Ditolak: < 2 complete",
-                        ])
+                        tooltips_simple[(idx_r, 0)] = cid
+                        res_str = str(getattr(r, "resources_involved", ""))
+                        if cid in same_res_cids:
+                            res_status = "Ya"
+                        elif not res_str or res_str.strip() in ("", ",", "-"):
+                            res_status = "Resource kosong"
+                        else:
+                            res_status = "Tidak"
+                        rows_simple.append([format_case_id_middle(cid), f"{r.complete_occurrences}x", res_status])
             else:
-                headers = ["Case", "Jumlah complete", "Resource sama"]
-                same_res_cids = set(r18.case_resource_summary_df["case_id"].astype(str)) if not r18.case_resource_summary_df.empty else set()
-                for idx_r, r in enumerate(r15.case_summary_df.itertuples(index=False)):
-                    cid = str(r.case_id)
-                    raw_ids.append(cid)
-                    tooltips[(idx_r, 0)] = cid
-                    res_str = str(getattr(r, "resources_involved", ""))
-                    if cid in same_res_cids:
-                        res_status = "Ya"
-                    elif not res_str or res_str.strip() in ("", ",", "-"):
-                        res_status = "Resource kosong"
-                    else:
-                        res_status = "Tidak"
-                    rows.append([format_case_id_middle(cid), f"{r.complete_occurrences}x", res_status])
-        else:
-            self.lbl_1518_rule.setText("11.18: W_Assess Potential Fraud complete >= 2x oleh org:resource yang SAMA")
-            if self.chk_show_excluded_1518.isChecked():
-                excl = r18.cases_from_1115_excluded_diff_resource
-                self.lbl_1518_notice.setText(
-                    f"Menampilkan {fmt_int(len(excl))} case yang lolos 11.15 tetapi ditolak 11.18 karena resource berbeda atau kosong."
-                )
-                self.lbl_1518_notice.setVisible(True)
-                headers = ["Case (Tidak Lolos)", "Resource Terlibat", "Alasan Ditolak"]
-                df15 = r15.case_summary_df
-                res_map = dict(zip(df15["case_id"].astype(str), df15["resources_involved"].astype(str))) if not df15.empty else {}
-                for idx_r, cid in enumerate(excl[:200]):
-                    raw_ids.append(cid)
-                    tooltips[(idx_r, 0)] = cid
-                    r_inv = res_map.get(cid, "—")
-                    reason = "Ditolak: Resource kosong" if r_inv.strip() in ("", "-", "nan") else "Ditolak: Resource berbeda"
-                    rows.append([format_case_id_middle(cid), r_inv, reason])
-            else:
-                headers = ["Case", "Resource", "Jumlah selesai"]
-                for idx_r, r in enumerate(r18.case_resource_summary_df.itertuples(index=False)):
-                    cid = str(r.case_id)
-                    raw_ids.append(cid)
-                    tooltips[(idx_r, 0)] = cid
-                    rows.append([format_case_id_middle(cid), str(getattr(r, "resource_id", "—")), f"{r.same_resource_completions}x"])
+                self.lbl_q_answer.setText(f"{fmt_int(r18.matching_case_count)} case")
+                self.lbl_q_pct.setText(f"{fmt_num(r18.matching_percentage, p)}%")
+                self.lbl_q_badge.setText(f"{fmt_int(r18.matching_case_count)} dari {fmt_int(total)} case")
+                self.lbl_q_rule.setText("11.18: W_Assess Potential Fraud complete >= 2x oleh org:resource yang SAMA.")
+                if self.chk_show_excluded.isChecked():
+                    excl = r18.cases_from_1115_excluded_diff_resource
+                    self.lbl_q_excl_notice.setText(
+                        f"Menampilkan {fmt_int(len(excl))} case yang lolos 11.15 tetapi ditolak 11.18 karena resource berbeda atau kosong."
+                    )
+                    self.lbl_q_excl_notice.setVisible(True)
+                    headers = ["Case (Tidak Lolos)", "Resource Terlibat", "Alasan Ditolak"]
+                    df15 = r15.case_summary_df
+                    res_map = dict(zip(df15["case_id"].astype(str), df15["resources_involved"].astype(str))) if not df15.empty else {}
+                    for idx_r, cid in enumerate(excl[:200]):
+                        raw_ids.append(cid)
+                        tooltips_simple[(idx_r, 0)] = cid
+                        r_inv = res_map.get(cid, "—")
+                        reason = "Ditolak: Resource kosong" if r_inv.strip() in ("", "-", "nan") else "Ditolak: Resource berbeda"
+                        rows_simple.append([format_case_id_middle(cid), r_inv, reason])
+                else:
+                    headers = ["Case", "Resource", "Jumlah selesai"]
+                    for idx_r, r in enumerate(r18.case_resource_summary_df.itertuples(index=False)):
+                        cid = str(r.case_id)
+                        raw_ids.append(cid)
+                        tooltips_simple[(idx_r, 0)] = cid
+                        rows_simple.append([format_case_id_middle(cid), str(getattr(r, "resource_id", "—")), f"{r.same_resource_completions}x"])
 
-        self._raw_ids_1518 = raw_ids
-        model = Simple3ColTableModel(headers, rows, self, tooltips=tooltips)
-        self.table_1518.setModel(model)
-        hh = self.table_1518.horizontalHeader()
+        elif code == "11.22":
+            r22 = b.ex1122
+            ans_txt = f"Ya, {fmt_int(r22.matching_case_count)} case" if r22.matching_case_count > 0 else "0 case"
+            self.lbl_q_answer.setText(ans_txt)
+            self.lbl_q_pct.setText(f"{fmt_num(r22.matching_percentage, p)}%")
+            self.lbl_q_badge.setText(f"{fmt_int(r22.matching_case_count)} dari {fmt_int(total)} case")
+            self.lbl_q_rule.setText("11.22: Eventually Follows — Case memuat O_Cancelled kemudian diikuti O_Accepted (posisi i < j, tidak harus bersebelahan).")
+            self.lbl_q_subnote.setText(
+                f"Analisis tambahan (Level OfferID): {fmt_int(r22.same_offer_id_matching_count)} case memiliki OfferID identik "
+                f"antara penawaran yang dibatalkan dan penawaran yang diterima (Penjelasan 7.3 PDF)."
+            )
+            self.lbl_q_subnote.setVisible(True)
+
+            headers = ["Case", "Posisi O_Cancelled (i)", "Posisi O_Accepted (j)"]
+            if not r22.case_summary_df.empty:
+                raw_ids = r22.case_summary_df["case_id"].astype(str).tolist()
+                columns = [
+                    raw_ids,
+                    r22.case_summary_df["cancelled_trace_pos"].to_numpy(),
+                    r22.case_summary_df["accepted_trace_pos"].to_numpy(),
+                ]
+            else:
+                raw_ids = []
+                columns = [[], [], []]
+            formatters = [None, lambda v: f"Posisi {int(v)} (i)", lambda v: f"Posisi {int(v)} (j)"]
+
+        else:
+            flt = self._custom_filter_result
+            if flt is None:
+                self.lbl_q_answer.setText("—")
+                self.lbl_q_pct.setText("")
+                self.lbl_q_badge.setText("Tekan Uji Filter")
+                self.lbl_q_rule.setText("Konfigurasikan filter proses generik di atas.")
+            else:
+                self.lbl_q_answer.setText(f"{fmt_int(flt.matching_case_count)} case")
+                self.lbl_q_pct.setText(f"{fmt_num(flt.matching_percentage, p)}%")
+                self.lbl_q_badge.setText(f"{fmt_int(flt.matching_case_count)} dari {fmt_int(flt.total_cases_denominator)} case")
+                self.lbl_q_dur_badge.setText(f"Rata-rata {fmt_num(flt.mean_duration_days, p)} hari")
+                self.lbl_q_dur_badge.setVisible(True)
+                self.lbl_q_rule.setText(flt.rule_description)
+                headers = ["Case", "Durasi", "Bukti Aturan"]
+                df_src = flt.case_summary_df
+                if not df_src.empty:
+                    raw_ids = df_src["case_id"].astype(str).tolist()
+                    columns = [raw_ids, df_src["duration_days"].to_numpy(), df_src["detail_note"].astype(str).tolist()]
+                else:
+                    raw_ids = []
+                    columns = [[], [], []]
+
+        self._raw_ids_query = raw_ids
+        if use_virtual:
+            model = VirtualColumnTableModel(headers, columns, formatters=formatters, tooltips_col0=raw_ids, parent=self)
+        else:
+            model = Simple3ColTableModel(headers, rows_simple, self, tooltips=tooltips_simple)
+        self.table_query_cases.setModel(model)
+        hh = self.table_query_cases.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Interactive)
         hh.setSectionResizeMode(1, QHeaderView.Interactive)
         hh.setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table_1518.setColumnWidth(0, 260)
-        self.table_1518.setColumnWidth(1, 180)
-
-        if rows:
-            self.table_1518.selectRow(0)
-            self._update_evidence_strip(self.strip_1518, raw_ids[0], code)
-        else:
-            self.strip_1518.set_trace("", [], [])
-
-    # ------------------------------------------------------------------
-    # TAB 4: EXERCISE 11.22
-    # ------------------------------------------------------------------
-    def _create_tab_1122(self) -> QWidget:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(14)
-
-        ans_row = QHBoxLayout()
-        ans_row.setSpacing(12)
-        ans_row.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-
-        self.lbl_22_ans = QLabel("—")
-        self.lbl_22_ans.setStyleSheet(f"background: transparent; border: none; font-size: 38px; font-weight: 700; color: {TEXT_PRIMARY};")
-        ans_row.addWidget(self.lbl_22_ans)
-
-        self.lbl_22_pct = QLabel("")
-        self.lbl_22_pct.setStyleSheet(f"background: transparent; border: none; font-size: 20px; font-weight: 500; color: {TEXT_MUTED};")
-        ans_row.addWidget(self.lbl_22_pct)
-
-        self.lbl_22_badge = QLabel("—")
-        self.lbl_22_badge.setStyleSheet(
-            f"background-color: {BG_SURFACE_MUTED}; color: {TEXT_PRIMARY}; "
-            f"border: 1px solid {BORDER}; border-radius: 6px; padding: 4px 10px; font-size: 13px; font-weight: 600;"
-        )
-        ans_row.addWidget(self.lbl_22_badge)
-        ans_row.addStretch()
-        layout.addLayout(ans_row)
-
-        self.lbl_22_rule = QLabel("Case memuat O_Cancelled lalu kemudian diikuti O_Accepted (posisi i < j, tidak harus bersebelahan)")
-        self.lbl_22_rule.setStyleSheet(f"background: transparent; border: none; font-size: 14px; font-weight: 600; color: {TEXT_PRIMARY};")
-        layout.addWidget(self.lbl_22_rule)
-
-        self.table_22 = QTableView()
-        self.table_22.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.table_22.horizontalHeader().setStretchLastSection(True)
-        self.table_22.verticalHeader().setVisible(False)
-        self.table_22.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table_22.clicked.connect(lambda idx: self._on_tab_table_clicked(idx, "_raw_ids_1122", self.strip_22, "11.22"))
-        layout.addWidget(self.table_22, stretch=1)
-
-        self.strip_22 = StripAlur()
-        layout.addWidget(self.strip_22)
-
-        self.lbl_22_offer_extra = QLabel("Analisis tambahan (Level OfferID): —")
-        self.lbl_22_offer_extra.setWordWrap(True)
-        self.lbl_22_offer_extra.setStyleSheet(f"background: transparent; border: none; font-size: 13px; color: {TEXT_MUTED};")
-        layout.addWidget(self.lbl_22_offer_extra)
-
-        act_row = QHBoxLayout()
-        act_row.setSpacing(10)
-        btn_exp = QPushButton("Buka di Case Explorer")
-        btn_exp.clicked.connect(lambda: self._open_table_selection_in_explorer(self.table_22, "_raw_ids_1122"))
-        act_row.addWidget(btn_exp)
-
-        btn_csv = QPushButton("Ekspor CSV soal ini")
-        btn_csv.clicked.connect(lambda: self._export_table_csv(self.table_22, "11.22"))
-        act_row.addWidget(btn_csv)
-
-        btn_rerun = QPushButton("Jalankan ulang")
-        btn_rerun.clicked.connect(self.on_rerun_all)
-        act_row.addWidget(btn_rerun)
-        act_row.addStretch()
-        layout.addLayout(act_row)
-
-        return widget
-
-    def _render_tab_1122(self) -> None:
-        b = self.bundle
-        if not b:
-            return
-        p = self.f02_precision
-        total = b.overview.total_cases
-        r22 = b.ex1122
-
-        ans_txt = f"Ya, {fmt_int(r22.matching_case_count)} case" if r22.matching_case_count > 0 else "0 case"
-        self.lbl_22_ans.setText(ans_txt)
-        self.lbl_22_pct.setText(f"{fmt_num(r22.matching_percentage, p)}%")
-        self.lbl_22_badge.setText(f"{fmt_int(r22.matching_case_count)} dari {fmt_int(total)} case")
-
-        headers = ["Case", "Posisi O_Cancelled (i)", "Posisi O_Accepted (j)"]
-        if not r22.case_summary_df.empty:
-            raw_ids = r22.case_summary_df["case_id"].astype(str).tolist()
-            columns: List[Sequence[Any]] = [
-                raw_ids,
-                r22.case_summary_df["cancelled_trace_pos"].to_numpy(),
-                r22.case_summary_df["accepted_trace_pos"].to_numpy(),
-            ]
-        else:
-            raw_ids = []
-            columns = [[], [], []]
-
-        formatters: List[Optional[Callable[[Any], str]]] = [
-            None,
-            lambda v: f"Posisi {int(v)} (i)",
-            lambda v: f"Posisi {int(v)} (j)",
-        ]
-
-        self.lbl_22_offer_extra.setText(
-            f"Analisis tambahan (Level OfferID): {fmt_int(r22.same_offer_id_matching_count)} case memiliki OfferID identik "
-            f"antara penawaran yang dibatalkan dan penawaran yang diterima (Penjelasan 7.3 PDF)."
-        )
-
-        self._raw_ids_1122 = raw_ids
-        model = VirtualColumnTableModel(
-            headers,
-            columns,
-            formatters=formatters,
-            tooltips_col0=raw_ids,
-            parent=self,
-        )
-        self.table_22.setModel(model)
-        hh = self.table_22.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.Interactive)
-        hh.setSectionResizeMode(1, QHeaderView.Interactive)
-        hh.setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table_22.setColumnWidth(0, 260)
-        self.table_22.setColumnWidth(1, 180)
+        self.table_query_cases.setColumnWidth(0, 260)
+        self.table_query_cases.setColumnWidth(1, 180)
 
         if raw_ids:
-            self.table_22.selectRow(0)
-            self._update_evidence_strip(self.strip_22, raw_ids[0], "11.22")
+            self.table_query_cases.selectRow(0)
+            self._update_evidence_strip(self.strip_query, raw_ids[0], code)
         else:
-            self.strip_22.set_trace("", [], [])
+            self.strip_query.set_trace("", [], [])
 
     # ------------------------------------------------------------------
-    # SHARED EVIDENCE & ACTION HELPERS FOR EXERCISE TABS
+    # SHARED EVIDENCE & ACTION HELPERS FOR QUERY TABLES
     # ------------------------------------------------------------------
     def _on_tab_table_clicked(self, idx: QModelIndex, ids_attr: str, strip: StripAlur, code: str) -> None:
         raw_ids = getattr(self, ids_attr, [])
@@ -3457,7 +5202,13 @@ class MainWindow(QMainWindow):
             return
 
         ev_list = events_df.to_dict(orient="records")
-        hl_indices = self._compute_highlight_indices(ev_list, code, has_lifecycle=b.report.has_lifecycle)
+        if code == "custom" and self._custom_filter_result is not None:
+            hl_acts = {self._custom_filter_result.highlight_activity_a}
+            if self._custom_filter_result.highlight_activity_b:
+                hl_acts.add(self._custom_filter_result.highlight_activity_b)
+            hl_indices = [i for i, ev in enumerate(ev_list) if str(ev.get("concept:name", "")).strip() in hl_acts]
+        else:
+            hl_indices = self._compute_highlight_indices(ev_list, code, has_lifecycle=b.report.has_lifecycle)
 
         strip.set_trace(
             case_id,
@@ -3533,11 +5284,11 @@ class MainWindow(QMainWindow):
         if label == "11.7 E":
             return b.ex117.sub_e.case_df
         if label == "11.15":
-            if self.chk_show_excluded_1518.isChecked():
+            if hasattr(self, "chk_show_excluded") and self.chk_show_excluded.isChecked():
                 return b.ex1115.excluded_summary_df
             return b.ex1115.case_summary_df
         if label == "11.18":
-            if self.chk_show_excluded_1518.isChecked():
+            if hasattr(self, "chk_show_excluded") and self.chk_show_excluded.isChecked():
                 excl = b.ex1118.cases_from_1115_excluded_diff_resource
                 df15 = b.ex1115.case_summary_df
                 res_map = dict(zip(df15["case_id"].astype(str), df15["resources_involved"].astype(str))) if not df15.empty else {}
@@ -3553,6 +5304,8 @@ class MainWindow(QMainWindow):
             return b.ex1118.case_resource_summary_df
         if label == "11.22":
             return b.ex1122.case_summary_df
+        if label == "custom" and getattr(self, "_custom_filter_result", None) is not None:
+            return self._custom_filter_result.case_summary_df
         return None
 
     def _mark_exported(self) -> None:
@@ -3592,102 +5345,270 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Ekspor Gagal", str(exc))
 
     # ------------------------------------------------------------------
-    # TAB 4: CASE EXPLORER (F07)
+    # TAB 4: CASES (DISCO 3-PANE: VARIANTS | CASES | CASE GRAPH + TABLE)
     # ------------------------------------------------------------------
-    def _create_tab_explorer(self) -> QWidget:
+    def _create_tab_cases(self) -> QWidget:
         widget = QWidget()
-        layout = QHBoxLayout(widget)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(24)
+        root = QHBoxLayout(widget)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
 
-        # Left panel (width 430px so full BPIC17 Case IDs are readable without ellipsis)
-        left_box = QWidget()
-        left_box.setFixedWidth(430)
-        ll = QVBoxLayout(left_box)
-        ll.setContentsMargins(0, 0, 0, 0)
-        ll.setSpacing(10)
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(6)
+
+        # ---- PANE 1: Variants List ----
+        pane_var = QFrame()
+        pane_var.setObjectName("CasesVarPane")
+        pane_var.setMinimumWidth(240)
+        pane_var.setMaximumWidth(285)
+        pane_var.setStyleSheet(
+            f"QFrame#CasesVarPane {{ background-color: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 10px; }}"
+        )
+        vl = QVBoxLayout(pane_var)
+        vl.setContentsMargins(10, 10, 10, 10)
+        vl.setSpacing(8)
+
+        self.lbl_cases_var_hdr = QLabel("Variants (0)")
+        self.lbl_cases_var_hdr.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {TEXT_PRIMARY};")
+        vl.addWidget(self.lbl_cases_var_hdr)
+
+        self.table_variants = QTableView()
+        self.table_variants.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.table_variants.horizontalHeader().setStretchLastSection(True)
+        self.table_variants.verticalHeader().setVisible(False)
+        self.table_variants.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table_variants.setStyleSheet("QTableView { border: none; border-radius: 6px; }")
+        self.table_variants.clicked.connect(self._on_variant_clicked)
+        vl.addWidget(self.table_variants, stretch=1)
+        splitter.addWidget(pane_var)
+
+        # ---- PANE 2: Cases Filter + Virtual Case List ----
+        pane_cases = QFrame()
+        pane_cases.setObjectName("CasesListPane")
+        pane_cases.setMinimumWidth(365)
+        pane_cases.setStyleSheet(
+            f"QFrame#CasesListPane {{ background-color: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 10px; }}"
+        )
+        cl = QVBoxLayout(pane_cases)
+        cl.setContentsMargins(12, 10, 12, 10)
+        cl.setSpacing(8)
 
         self._exp_search_timer = QTimer(self)
         self._exp_search_timer.setSingleShot(True)
         self._exp_search_timer.setInterval(180)
         self._exp_search_timer.timeout.connect(self._apply_explorer_filter)
 
+        search_row = QHBoxLayout()
+        search_row.setSpacing(6)
         self.exp_search = QLineEdit()
         self.exp_search.setPlaceholderText("Cari Case ID...")
         self.exp_search.textChanged.connect(lambda _: self._exp_search_timer.start())
-        ll.addWidget(self.exp_search)
-
-        filter_row = QHBoxLayout()
-        filter_row.setSpacing(8)
-        self.cmb_exp_group = QComboBox()
-        self.cmb_exp_group.addItems([
-            "Semua case",
-            "11.7 C (Berhasil)",
-            "11.7 D (Tidak berhasil)",
-            "11.7 E (Dibatalkan)",
-            "11.15 (Fraud 2x)",
-            "11.18 (Resource sama)",
-            "11.22 (Cancelled lalu Accepted)",
-        ])
-        self.cmb_exp_group.currentIndexChanged.connect(self._on_explorer_group_changed)
-        filter_row.addWidget(self.cmb_exp_group, stretch=1)
+        search_row.addWidget(self.exp_search, stretch=1)
 
         btn_reset = QPushButton("Reset")
         btn_reset.clicked.connect(self._on_explorer_reset)
-        filter_row.addWidget(btn_reset)
-        ll.addLayout(filter_row)
+        search_row.addWidget(btn_reset)
+        cl.addLayout(search_row)
+
+        self.cmb_exp_group = QComboBox()
+        self.cmb_exp_group.addItems([
+            "Semua case",
+            "Contains O_Accepted (11.7 C)",
+            "Contains O_Refused (11.7 D)",
+            "Endpoint O_Cancelled (11.7 E)",
+            "Fraud >= 2x complete (11.15)",
+            "Resource sama (11.18)",
+            "O_Cancelled -> O_Accepted (11.22)",
+        ])
+        self.cmb_exp_group.currentIndexChanged.connect(self._on_explorer_group_changed)
+        cl.addWidget(self.cmb_exp_group)
 
         self.lbl_exp_group_info = QLabel("Memuat daftar case...")
         self.lbl_exp_group_info.setWordWrap(True)
-        self.lbl_exp_group_info.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 12px;")
-        ll.addWidget(self.lbl_exp_group_info)
+        self.lbl_exp_group_info.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+        cl.addWidget(self.lbl_exp_group_info)
 
         self.table_exp_cases = QTableView()
         self.table_exp_cases.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.table_exp_cases.horizontalHeader().setStretchLastSection(True)
         self.table_exp_cases.verticalHeader().setVisible(False)
+        self.table_exp_cases.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table_exp_cases.setStyleSheet("QTableView { border: none; border-radius: 6px; }")
         self.table_exp_cases.clicked.connect(self._on_exp_case_clicked)
-        ll.addWidget(self.table_exp_cases, stretch=1)
+        cl.addWidget(self.table_exp_cases, stretch=1)
+        splitter.addWidget(pane_cases)
 
-        layout.addWidget(left_box)
+        # ---- PANE 3: Right Case Inspector (Timeline Strip + Graph/Table Switch) ----
+        pane_detail = QWidget()
+        dl = QVBoxLayout(pane_detail)
+        dl.setContentsMargins(6, 0, 0, 0)
+        dl.setSpacing(10)
 
-        v_div = QFrame()
-        v_div.setFixedWidth(1)
-        v_div.setStyleSheet(f"background-color: {BORDER}; border: none;")
-        layout.addWidget(v_div)
-
-        # Right panel (tanpa bingkai kartu)
-        right_box = QWidget()
-        rl = QVBoxLayout(right_box)
-        rl.setContentsMargins(0, 0, 0, 0)
-        rl.setSpacing(10)
-
-        # Summary line
-        self.lbl_exp_summary = QLabel("Pilih sebuah case untuk melihat alur event-nya.")
-        self.lbl_exp_summary.setStyleSheet(f"background: transparent; border: none; font-size: 15px; font-weight: 700; color: {TEXT_PRIMARY};")
-        rl.addWidget(self.lbl_exp_summary)
+        hdr_row = QHBoxLayout()
+        hdr_text_col = QVBoxLayout()
+        hdr_text_col.setSpacing(2)
+        self.lbl_exp_summary = QLabel("Pilih sebuah case untuk melihat alur event.")
+        self.lbl_exp_summary.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {TEXT_PRIMARY};")
+        hdr_text_col.addWidget(self.lbl_exp_summary)
 
         self.lbl_exp_flow = QLabel("—")
-        self.lbl_exp_flow.setStyleSheet(f"background: transparent; border: none; font-size: 13px; color: {TEXT_MUTED};")
-        rl.addWidget(self.lbl_exp_flow)
+        self.lbl_exp_flow.setStyleSheet(f"font-size: 12px; color: {TEXT_MUTED};")
+        hdr_text_col.addWidget(self.lbl_exp_flow)
+        hdr_row.addLayout(hdr_text_col, stretch=1)
 
-        # Trace Events Table (Waktu, Aktivitas + lifecycle subtext, Resource)
+        btn_cases_filter = QPushButton("Filter && Kueri")
+        btn_cases_filter.clicked.connect(lambda: self._open_filter_workbench())
+        hdr_row.addWidget(btn_cases_filter)
+        dl.addLayout(hdr_row)
+
+        # Top timeline + right metrics box (Disco Case view top strip)
+        strip_box = QFrame()
+        strip_box.setObjectName("CaseTimelineBox")
+        strip_box.setStyleSheet(
+            f"QFrame#CaseTimelineBox {{ background-color: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 10px; }}"
+        )
+        sb_l = QHBoxLayout(strip_box)
+        sb_l.setContentsMargins(12, 10, 12, 10)
+        sb_l.setSpacing(14)
+
+        self.case_timeline_strip = CaseTimelineStripWidget()
+        sb_l.addWidget(self.case_timeline_strip, stretch=1)
+
+        meta_box = QWidget()
+        meta_box.setFixedWidth(220)
+        mg = QGridLayout(meta_box)
+        mg.setContentsMargins(6, 0, 0, 0)
+        mg.setVerticalSpacing(4)
+        mg.setHorizontalSpacing(8)
+        self.lbl_case_meta: Dict[str, QLabel] = {}
+        for r_i, (mk, mt) in enumerate([("events", "Event"), ("start", "Mulai"), ("dur", "Durasi"), ("variant", "Varian")]):
+            lk = QLabel(mt)
+            lk.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+            lv = QLabel("—")
+            lv.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            lv.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 12px; font-weight: 700;")
+            mg.addWidget(lk, r_i, 0)
+            mg.addWidget(lv, r_i, 1)
+            self.lbl_case_meta[mk] = lv
+        sb_l.addWidget(meta_box)
+        dl.addWidget(strip_box)
+
+        # Switcher: Graph | Table + Detail Attributes checkbox
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        self.btn_case_graph = QPushButton("Graph")
+        self.btn_case_graph.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_case_graph.clicked.connect(lambda: self._set_case_detail_mode("graph"))
+        mode_row.addWidget(self.btn_case_graph)
+
+        self.btn_case_table = QPushButton("Table")
+        self.btn_case_table.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_case_table.clicked.connect(lambda: self._set_case_detail_mode("table"))
+        mode_row.addWidget(self.btn_case_table)
+
+        mode_row.addStretch()
+
+        self.chk_exp_detail = QCheckBox("Tampilkan detail (Offer ID, Event ID / Atribut)")
+        self.chk_exp_detail.setStyleSheet(f"font-size: 13px; color: {TEXT_MUTED};")
+        self.chk_exp_detail.stateChanged.connect(self._on_exp_detail_toggled)
+        mode_row.addWidget(self.chk_exp_detail)
+        dl.addLayout(mode_row)
+
+        # Stacked Detail Area: Page 0 = Graph Step Cards, Page 1 = Structured Event Table
+        self.case_detail_stack = QStackedWidget()
+
+        self.case_graph_scroll = QScrollArea()
+        self.case_graph_scroll.setWidgetResizable(True)
+        self.case_graph_scroll.setStyleSheet(
+            f"QScrollArea {{ background-color: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 10px; }}"
+        )
+        self.case_graph_container = QWidget()
+        self.case_graph_container.setStyleSheet(f"background-color: {BG_CARD};")
+        self.case_graph_layout = QVBoxLayout(self.case_graph_container)
+        self.case_graph_layout.setContentsMargins(20, 16, 20, 16)
+        self.case_graph_layout.setSpacing(4)
+        self.case_graph_layout.setAlignment(Qt.AlignTop)
+        self.case_graph_scroll.setWidget(self.case_graph_container)
+        self.case_detail_stack.addWidget(self.case_graph_scroll)
+
         self.table_exp_events = QTableView()
         self.table_exp_events.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.table_exp_events.horizontalHeader().setStretchLastSection(True)
         self.table_exp_events.verticalHeader().setVisible(False)
         self.table_exp_events.setItemDelegateForColumn(1, ActivityLifecycleDelegate(self.table_exp_events))
-        rl.addWidget(self.table_exp_events, stretch=1)
+        self.case_detail_stack.addWidget(self.table_exp_events)
 
-        # Checkbox: Tampilkan detail (Offer ID, Event ID)
-        self.chk_exp_detail = QCheckBox("Tampilkan detail (Offer ID, Event ID)")
-        self.chk_exp_detail.setStyleSheet(f"font-size: 13px; color: {TEXT_MUTED};")
-        self.chk_exp_detail.stateChanged.connect(self._on_exp_detail_toggled)
-        rl.addWidget(self.chk_exp_detail)
+        dl.addWidget(self.case_detail_stack, stretch=1)
+        splitter.addWidget(pane_detail)
 
-        layout.addWidget(right_box, stretch=1)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+        splitter.setStretchFactor(2, 6)
+        root.addWidget(splitter, stretch=1)
 
+        self._set_case_detail_mode("graph")
         return widget
+
+    def _set_case_detail_mode(self, mode: str) -> None:
+        self.case_detail_mode = mode
+        self.case_detail_stack.setCurrentIndex(0 if mode == "graph" else 1)
+        for m, btn in (("graph", self.btn_case_graph), ("table", self.btn_case_table)):
+            if mode == m:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {NAVY}; color: #FFFFFF; border: 1px solid {NAVY}; "
+                    f"border-radius: 8px; padding: 5px 16px; font-weight: 700; font-size: 13px; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER}; "
+                    f"border-radius: 8px; padding: 5px 16px; font-weight: 500; font-size: 13px; }}"
+                )
+
+    def _render_cases_variants_list(self) -> None:
+        b = self.bundle
+        if not b or not b.variants:
+            return
+        vdf = b.variants.variants_df
+        total_cases = b.overview.total_cases
+        self.lbl_cases_var_hdr.setText(f"Variants ({fmt_int(b.variants.total_variants)})")
+
+        names = ["Semua log"]
+        counts_txt = [f"{fmt_int(total_cases)} case"]
+        raw_keys: List[Optional[str]] = [None]
+        tooltips = [f"Tampilkan seluruh {fmt_int(total_cases)} case"]
+
+        if not vdf.empty:
+            for r in vdf.itertuples(index=False):
+                vn = str(r.variant_name)
+                names.append(vn)
+                counts_txt.append(f"{fmt_int(int(r.case_count))} ({fmt_num(float(r.percentage), 1)}%)")
+                raw_keys.append(vn)
+                tooltips.append(f"{vn}: {r.trace_signature}")
+
+        self._variant_row_keys = raw_keys
+        model = VirtualColumnTableModel(["Varian", "Case"], [names, counts_txt], tooltips_col0=tooltips, parent=self)
+        self.table_variants.setModel(model)
+        hh = self.table_variants.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Interactive)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table_variants.setColumnWidth(0, 108)
+        self.table_variants.selectRow(0)
+
+    def _on_variant_clicked(self, idx: QModelIndex) -> None:
+        if not idx.isValid() or not hasattr(self, "_variant_row_keys"):
+            return
+        r = idx.row()
+        if 0 <= r < len(self._variant_row_keys):
+            self.selected_variant_filter = self._variant_row_keys[r]
+            self._on_explorer_group_changed()
+
+    def _open_variant_in_cases(self, variant_name: str) -> None:
+        self._set_active_tab(self.body_stack.indexOf(self.tab_cases))
+        self.selected_variant_filter = variant_name
+        if hasattr(self, "_variant_row_keys") and variant_name in self._variant_row_keys:
+            row_i = self._variant_row_keys.index(variant_name)
+            self.table_variants.selectRow(row_i)
+        self._on_explorer_group_changed()
 
     def _on_explorer_group_changed(self) -> None:
         if not self.bundle:
@@ -3698,25 +5619,31 @@ class MainWindow(QMainWindow):
 
         if idx == 0:
             df = b.overview.case_table
-            info = f"Menampilkan {fmt_int(len(df))} dari {fmt_int(total)} case (100,00%)"
+            info = f"Menampilkan {fmt_int(len(df))} dari {fmt_int(total)} case"
         elif idx == 1:
             df = b.ex117.sub_c.case_df
-            info = f"11.7 C (Contains O_Accepted): {fmt_int(len(df))} dari {fmt_int(total)} case ({fmt_num(b.ex117.sub_c.case_percentage, self.f02_precision)}%)"
+            info = f"11.7 C (Contains O_Accepted): {fmt_int(len(df))} ({fmt_num(b.ex117.sub_c.case_percentage, self.f02_precision)}%)"
         elif idx == 2:
             df = b.ex117.sub_d.case_df
-            info = f"11.7 D (Contains O_Refused): {fmt_int(len(df))} dari {fmt_int(total)} case ({fmt_num(b.ex117.sub_d.case_percentage, self.f02_precision)}%)"
+            info = f"11.7 D (Contains O_Refused): {fmt_int(len(df))} ({fmt_num(b.ex117.sub_d.case_percentage, self.f02_precision)}%)"
         elif idx == 3:
             df = b.ex117.sub_e.case_df
-            info = f"11.7 E (Endpoint O_Cancelled): {fmt_int(len(df))} dari {fmt_int(total)} case ({fmt_num(b.ex117.sub_e.case_percentage, self.f02_precision)}%)"
+            info = f"11.7 E (Endpoint O_Cancelled): {fmt_int(len(df))} ({fmt_num(b.ex117.sub_e.case_percentage, self.f02_precision)}%)"
         elif idx == 4:
             df = b.ex1115.case_summary_df
-            info = f"11.15 (Fraud >= 2x complete): {fmt_int(len(df))} dari {fmt_int(total)} case ({fmt_num(b.ex1115.matching_percentage, self.f02_precision)}%)"
+            info = f"11.15 (Fraud >= 2x complete): {fmt_int(len(df))} ({fmt_num(b.ex1115.matching_percentage, self.f02_precision)}%)"
         elif idx == 5:
             df = b.ex1118.case_resource_summary_df
-            info = f"11.18 (Resource sama): {fmt_int(b.ex1118.matching_case_count)} dari {fmt_int(total)} case ({fmt_num(b.ex1118.matching_percentage, self.f02_precision)}%)"
+            info = f"11.18 (Resource sama): {fmt_int(b.ex1118.matching_case_count)} ({fmt_num(b.ex1118.matching_percentage, self.f02_precision)}%)"
         else:
             df = b.ex1122.case_summary_df
-            info = f"11.22 (O_Cancelled -> O_Accepted): {fmt_int(len(df))} dari {fmt_int(total)} case ({fmt_num(b.ex1122.matching_percentage, self.f02_precision)}%)"
+            info = f"11.22 (O_Cancelled -> O_Accepted): {fmt_int(len(df))} ({fmt_num(b.ex1122.matching_percentage, self.f02_precision)}%)"
+
+        if self.selected_variant_filter and b.variants and not df.empty:
+            v_map = b.variants.case_variant_map
+            mask = df["case_id"].astype(str).map(lambda c: v_map.get(c) == self.selected_variant_filter)
+            df = df[mask]
+            info = f"{self.selected_variant_filter} + {info}: {fmt_int(len(df))} case"
 
         self.lbl_exp_group_info.setText(info)
         self._exp_current_df = df
@@ -3732,12 +5659,15 @@ class MainWindow(QMainWindow):
             self._populate_explorer_case_list(self._exp_current_df)
         else:
             filtered = self._exp_current_df[
-                self._exp_current_df["case_id"].astype(str).str.contains(text.strip(), case=False, na=False)
+                self._exp_current_df["case_id"].astype(str).str.contains(text.strip(), regex=False, case=False, na=False)
             ]
             self._populate_explorer_case_list(filtered)
 
     def _on_explorer_reset(self) -> None:
         self.exp_search.clear()
+        self.selected_variant_filter = None
+        if hasattr(self, "table_variants") and self.table_variants.model() is not None:
+            self.table_variants.selectRow(0)
         self.cmb_exp_group.setCurrentIndex(0)
         if self.bundle:
             self._on_explorer_group_changed()
@@ -3771,13 +5701,12 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         self.table_exp_cases.setModel(model)
-        # Interactive fixed widths keep 31.509+ rows instantaneous without freezing UI
         hh = self.table_exp_cases.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Interactive)
         hh.setSectionResizeMode(1, QHeaderView.Interactive)
         hh.setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table_exp_cases.setColumnWidth(0, 235)
-        self.table_exp_cases.setColumnWidth(1, 55)
+        self.table_exp_cases.setColumnWidth(0, 185)
+        self.table_exp_cases.setColumnWidth(1, 62)
 
         if cids:
             self.table_exp_cases.selectRow(0)
@@ -3786,6 +5715,8 @@ class MainWindow(QMainWindow):
             self.lbl_exp_summary.setText("Tidak ada case yang cocok dengan filter.")
             self.lbl_exp_flow.setText("—")
             self._current_exp_ev_df = pd.DataFrame()
+            self.case_timeline_strip.set_events(pd.DataFrame(), set())
+            self._render_case_graph_view(pd.DataFrame(), set())
             self.table_exp_events.setModel(Simple3ColTableModel(["Waktu", "Aktivitas", "Resource"], [], self))
 
     def _on_exp_case_clicked(self, idx: QModelIndex) -> None:
@@ -3793,8 +5724,7 @@ class MainWindow(QMainWindow):
             return
         row = idx.row()
         if 0 <= row < len(self._exp_raw_cids):
-            cid = self._exp_raw_cids[row]
-            self._display_explorer_case_events(cid)
+            self._display_explorer_case_events(self._exp_raw_cids[row])
 
     def _display_explorer_case_events(self, case_id: str) -> None:
         b = self.bundle
@@ -3804,28 +5734,57 @@ class MainWindow(QMainWindow):
         if ev_df.empty:
             return
 
-        # Case metadata
         cs = b.context.case_summary_df
         dur_d = 0.0
         f_act = "-"
         l_act = "-"
+        start_s = "-"
         if case_id in cs.index:
             row = cs.loc[case_id]
             dur_d = float(row["duration_days"])
             f_act = str(row["first_activity"])
             l_act = str(row["last_activity"])
+            start_s = format_timestamp_compact(str(row["start_timestamp"]))
 
+        var_name = b.variants.case_variant_map.get(case_id, "—") if b.variants else "—"
         self.lbl_exp_summary.setText(
-            f"{format_case_id_middle(case_id, max_len=45)}: {fmt_int(len(ev_df))} event, durasi {fmt_num(dur_d, self.f02_precision)} hari"
+            f"{format_case_id_middle(case_id, max_len=45)} ({fmt_int(len(ev_df))} event)"
         )
         self.lbl_exp_summary.setToolTip(str(case_id))
         self.lbl_exp_flow.setText(f"Aktivitas awal: {f_act}, aktivitas akhir: {l_act}")
 
+        self.lbl_case_meta["events"].setText(fmt_int(len(ev_df)))
+        self.lbl_case_meta["start"].setText(start_s)
+        self.lbl_case_meta["dur"].setText(f"{fmt_num(dur_d, self.f02_precision)} hari")
+        self.lbl_case_meta["variant"].setText(var_name)
+
+        self._current_exp_case_id = case_id
         self._current_exp_ev_df = ev_df
         self._render_explorer_events_table()
 
     def _on_exp_detail_toggled(self, _) -> None:
         self._render_explorer_events_table()
+
+    def _resolve_detail_extra_columns(self, df: pd.DataFrame) -> Tuple[bool, List[str]]:
+        has_bpic_detail = ("OfferID" in df.columns) or ("EventID" in df.columns)
+        if has_bpic_detail:
+            return True, ["OfferID", "EventID"]
+        core_skip = {
+            "case:concept:name",
+            "concept:name",
+            "time:timestamp",
+            "lifecycle:transition",
+            "org:resource",
+            "_event_idx",
+            "_trace_pos",
+        }
+        avail = (
+            self.bundle.report.detected_event_attributes
+            if self.bundle and self.bundle.report.detected_event_attributes
+            else [c for c in df.columns if c not in core_skip and not str(c).startswith("case:")]
+        )
+        extra_cols = [c for c in avail if c in df.columns and c not in core_skip][:3]
+        return False, extra_cols
 
     def _render_explorer_events_table(self) -> None:
         if not hasattr(self, "_current_exp_ev_df") or self._current_exp_ev_df.empty:
@@ -3833,29 +5792,13 @@ class MainWindow(QMainWindow):
         df = self._current_exp_ev_df
         show_detail = self.chk_exp_detail.isChecked()
 
-        has_bpic_detail = ("OfferID" in df.columns) or ("EventID" in df.columns)
-        extra_cols: List[str] = []
+        has_bpic_detail, extra_cols = self._resolve_detail_extra_columns(df)
         if show_detail:
-            if has_bpic_detail:
-                extra_cols = ["OfferID", "EventID"]
-                headers = ["Waktu", "Aktivitas", "Resource", "Offer ID", "Event ID"]
-            else:
-                core_skip = {
-                    "case:concept:name",
-                    "concept:name",
-                    "time:timestamp",
-                    "lifecycle:transition",
-                    "org:resource",
-                    "_event_idx",
-                    "_trace_pos",
-                }
-                avail = (
-                    self.bundle.report.detected_event_attributes
-                    if self.bundle and self.bundle.report.detected_event_attributes
-                    else [c for c in df.columns if c not in core_skip and not str(c).startswith("case:")]
-                )
-                extra_cols = [c for c in avail if c in df.columns and c not in core_skip][:3]
-                headers = ["Waktu", "Aktivitas", "Resource"] + extra_cols
+            headers = (
+                ["Waktu", "Aktivitas", "Resource", "Offer ID", "Event ID"]
+                if has_bpic_detail
+                else ["Waktu", "Aktivitas", "Resource"] + extra_cols
+            )
         else:
             headers = ["Waktu", "Aktivitas", "Resource"]
 
@@ -3907,8 +5850,137 @@ class MainWindow(QMainWindow):
         else:
             hh.setSectionResizeMode(2, QHeaderView.Stretch)
 
+        self.case_timeline_strip.set_events(df, hl_rows)
+        self._render_case_graph_view(df, hl_rows)
+
+    def _render_case_graph_view(self, df: pd.DataFrame, hl_rows: set) -> None:
+        while self.case_graph_layout.count():
+            item = self.case_graph_layout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        if df is None or df.empty:
+            lbl = QLabel("Pilih sebuah case untuk melihat diagram alur event.")
+            lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 13px;")
+            self.case_graph_layout.addWidget(lbl)
+            return
+
+        show_detail = self.chk_exp_detail.isChecked()
+        _, extra_cols = self._resolve_detail_extra_columns(df)
+        ev_list = df.to_dict(orient="records")
+        ts_series = pd.to_datetime(df["time:timestamp"], utc=True, errors="coerce")
+        ts_list = ts_series.tolist()
+
+        max_cards = 120
+        n_total = len(ev_list)
+        render_count = min(n_total, max_cards)
+
+        card_h = 72 if show_detail else 58
+        for idx in range(render_count):
+            rec = ev_list[idx]
+            is_hl = idx in hl_rows
+            act = str(rec.get("concept:name", "—"))
+            ts_str = format_timestamp_compact(str(rec.get("time:timestamp", "—")))
+            lc_raw = rec.get("lifecycle:transition", "")
+            lc = "" if pd.isna(lc_raw) else str(lc_raw).strip()
+
+            res_raw = rec.get("org:resource", "")
+            if pd.isna(res_raw) or not str(res_raw).strip():
+                grp_raw = rec.get("org:group", "")
+                res = "tanpa resource" if pd.isna(grp_raw) or not str(grp_raw).strip() else str(grp_raw).strip()
+            else:
+                res = str(res_raw).strip()
+
+            card = QFrame()
+            card.setObjectName("CaseGraphCard")
+            card.setFixedHeight(card_h)
+            card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            if is_hl:
+                card.setStyleSheet(
+                    f"QFrame#CaseGraphCard {{ background-color: {AMBER_BG}; border: 1px solid {AMBER_BORDER}; border-radius: 10px; }}"
+                )
+            else:
+                card.setStyleSheet(
+                    f"QFrame#CaseGraphCard {{ background-color: {BG_SURFACE_MUTED}; border: 1px solid {BORDER}; border-radius: 10px; }}"
+                )
+            cl = QHBoxLayout(card)
+            cl.setContentsMargins(12, 8, 14, 8)
+            cl.setSpacing(12)
+
+            badge_num = QLabel(str(idx + 1))
+            badge_num.setFixedSize(28, 28)
+            badge_num.setAlignment(Qt.AlignCenter)
+            badge_num.setStyleSheet(
+                f"background-color: {AMBER_TEXT if is_hl else NAVY}; color: #FFFFFF; "
+                f"border-radius: 6px; font-size: 12px; font-weight: 700;"
+            )
+            cl.addWidget(badge_num)
+
+            txt_col = QVBoxLayout()
+            txt_col.setSpacing(2)
+            lbl_act = QLabel(act)
+            lbl_act.setStyleSheet(
+                f"color: {AMBER_TEXT if is_hl else TEXT_PRIMARY}; font-size: 13px; font-weight: 700;"
+            )
+            txt_col.addWidget(lbl_act)
+
+            meta_line = f"{ts_str}   oleh {res}"
+            if lc:
+                meta_line += f"   (lifecycle: {lc})"
+            if show_detail:
+                for col_name in extra_cols:
+                    raw_v = rec.get(col_name, "")
+                    if not pd.isna(raw_v) and str(raw_v).strip() and str(raw_v).strip().lower() != "nan":
+                        meta_line += f"   {col_name}: {str(raw_v).strip()}"
+            lbl_meta = QLabel(meta_line)
+            lbl_meta.setWordWrap(True)
+            lbl_meta.setStyleSheet(f"color: {AMBER_TEXT if is_hl else TEXT_MUTED}; font-size: 12px;")
+            txt_col.addWidget(lbl_meta)
+            cl.addLayout(txt_col, stretch=1)
+
+            self.case_graph_layout.addWidget(card)
+
+            if idx < render_count - 1:
+                conn_w = QWidget()
+                conn_w.setFixedHeight(28)
+                conn_w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                conn_row = QHBoxLayout(conn_w)
+                conn_row.setContentsMargins(20, 2, 0, 2)
+                conn_row.setSpacing(8)
+                t_curr = ts_list[idx]
+                t_next = ts_list[idx + 1]
+                wait_sec = 0.0
+                if pd.notna(t_curr) and pd.notna(t_next):
+                    wait_sec = max((t_next - t_curr).total_seconds(), 0.0)
+                arrow_lbl = QLabel(f"↓   {format_wait_duration(wait_sec)}")
+                arrow_lbl.setStyleSheet(
+                    f"background-color: {BG_CARD}; color: {TEXT_MUTED}; border: 1px solid {BORDER}; "
+                    f"border-radius: 6px; padding: 2px 10px; font-size: 11px; font-weight: 600;"
+                )
+                conn_row.addWidget(arrow_lbl)
+                conn_row.addStretch()
+                self.case_graph_layout.addWidget(conn_w)
+
+        if n_total > max_cards:
+            lbl_cap = QLabel(
+                f"Menampilkan {max_cards} dari {fmt_int(n_total)} event pada mode Graph. Buka tab Table untuk melihat semua event."
+            )
+            lbl_cap.setFixedHeight(28)
+            lbl_cap.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; padding-top: 6px;")
+            self.case_graph_layout.addWidget(lbl_cap)
+
+        total_h = 32 + render_count * card_h + max(render_count - 1, 0) * (28 + 8) + (36 if n_total > max_cards else 0)
+        self.case_graph_container.setMinimumHeight(total_h)
+        self.case_graph_container.adjustSize()
+
     def _select_case_in_explorer(self, case_id: str) -> None:
-        self._set_active_tab(self.body_stack.indexOf(self.tab_explorer))  # Switch to Case Explorer
+        self._set_active_tab(self.body_stack.indexOf(self.tab_cases))
+        self.selected_variant_filter = None
+        if hasattr(self, "table_variants") and self.table_variants.model() is not None:
+            self.table_variants.selectRow(0)
         self.cmb_exp_group.setCurrentIndex(0)
         self.exp_search.setText(case_id)
         self._display_explorer_case_events(case_id)
@@ -3924,6 +5996,10 @@ class MainWindow(QMainWindow):
 
     def _on_navigate_from_drawer(self, tab_idx: int) -> None:
         self._set_active_tab(tab_idx)
+        self.drawer.hide()
+
+    def _on_navigate_query_from_drawer(self, query_code: str) -> None:
+        self._open_filter_workbench(preset=query_code)
         self.drawer.hide()
 
     def _show_about_dialog(self) -> None:
@@ -3993,18 +6069,23 @@ class MainWindow(QMainWindow):
             "data/Sepsis Cases - Event Log.xes",
             "Sepsis Cases - Event Log.xes",
             "data/Sepsis_Cases_-_Event_Log.xes.gz",
+            "data/SepsisCases.xes",
+            "data/Sepsis.xes",
         )
-        for base_dir in (os.getcwd(), proj_root):
+        for base_dir in (os.getcwd(), proj_root, os.path.expanduser("~/Downloads")):
             for rel in rel_candidates:
                 cand = os.path.join(base_dir, rel)
                 if os.path.exists(cand):
                     self.start_analysis(cand)
                     return
-        QMessageBox.warning(
+        path, _ = QFileDialog.getOpenFileName(
             self,
-            "Berkas Sepsis Tidak Ditemukan",
-            "Letakkan dataset Sepsis Cases - Event Log (.xes.gz atau .xes) di folder data/.",
+            "Pilih Berkas Sepsis Cases Event Log (.xes / .xes.gz)",
+            os.path.expanduser("~/Downloads"),
+            "XES Files (*.xes *.xes.gz)",
         )
+        if path:
+            self.start_analysis(path)
 
     def on_load_bpic17(self) -> None:
         proj_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -4039,12 +6120,26 @@ class MainWindow(QMainWindow):
     def on_rerun_all(self) -> None:
         if not self.bundle:
             return
-        self.start_analysis(self.bundle.report.file_path, existing_context=self.bundle.context)
+        self.start_analysis(
+            self.bundle.report.file_path,
+            existing_context=self.bundle.context,
+            keep_original_bundle=self._is_filtered_run,
+        )
 
-    def start_analysis(self, file_path: str, existing_context: Optional[EventLogContext] = None) -> None:
+    def start_analysis(
+        self,
+        file_path: str,
+        existing_context: Optional[EventLogContext] = None,
+        keep_original_bundle: bool = False,
+    ) -> None:
         if self.worker is not None and self.worker.isRunning():
             return
 
+        if not keep_original_bundle:
+            self._is_filtered_run = False
+            self.active_filter_desc = ""
+            if hasattr(self, "filter_banner"):
+                self.filter_banner.setVisible(False)
         self._reset_discovery_state("Menunggu pemuatan event log selesai...")
         self.lbl_header_file.setText(os.path.basename(file_path))
         self.badge_status.set_status("busy", "Memuat...")
@@ -4083,6 +6178,15 @@ class MainWindow(QMainWindow):
         self.btn_ganti_data.setEnabled(True)
         self.btn_ekspor.setEnabled(True)
         self.bundle = bundle
+        if not self._is_filtered_run:
+            self._original_bundle = bundle
+            self.filter_banner.setVisible(False)
+        else:
+            orig_cases = self._original_bundle.overview.total_cases if self._original_bundle else bundle.overview.total_cases
+            self.lbl_filter_banner.setText(
+                f"Filter aktif: {self.active_filter_desc} (Menampilkan {fmt_int(bundle.overview.total_cases)} dari {fmt_int(orig_cases)} case)"
+            )
+            self.filter_banner.setVisible(True)
         rep = bundle.report
         ov = bundle.overview
 
@@ -4181,10 +6285,31 @@ class MainWindow(QMainWindow):
         else:
             self.hist_durasi.set_durations([])
 
-        # Refresh all precision-dependent numbers across Data, Jawaban, Detail
+        # Smart default Jalur % and zoom on Map (clean backbone on large logs)
+        if bundle.dfg is not None:
+            default_paths = 100 if len(bundle.dfg.edges) <= 25 else 18
+            default_zoom = 100 if len(bundle.dfg.nodes) <= 12 else 82
+            self.slider_map_acts.blockSignals(True)
+            self.slider_map_paths.blockSignals(True)
+            self.slider_map_zoom.blockSignals(True)
+            self.slider_map_acts.setValue(100)
+            self.slider_map_paths.setValue(default_paths)
+            self.slider_map_zoom.setValue(default_zoom)
+            self.lbl_map_acts_val.setText("100%")
+            self.lbl_map_paths_val.setText(f"{default_paths}%")
+            self.lbl_map_zoom.setText(f"{default_zoom}%")
+            self.dfg_view.set_zoom_pct(default_zoom)
+            self.slider_map_acts.blockSignals(False)
+            self.slider_map_paths.blockSignals(False)
+            self.slider_map_zoom.blockSignals(False)
+        self._custom_filter_result = None
+        self.selected_variant_filter = None
+
+        # Refresh all precision-dependent numbers across Data, Map, Statistics, Cases
         self._refresh_all_numbers_precision()
 
-        # 3. Update Case Explorer
+        # 3. Update Cases Explorer (Variants + Case List)
+        self._render_cases_variants_list()
         self._on_explorer_group_changed()
 
         # 4. Update Checklist Drawer
@@ -4213,10 +6338,11 @@ class MainWindow(QMainWindow):
             f"Slow (>= 45 hari): {fmt_int(ov.slow_cases_count)} ({fmt_num(ov.slow_cases_pct, p)}%)"
         )
 
-        # Refresh Exercise 11.7, 11.15 & 11.18, and 11.22 tabs
-        self._render_tab_117()
-        self._render_tab_1518()
-        self._render_tab_1122()
+        # Refresh Map, Statistics (Ringkasan, Aktivitas, Resource, Filter & Kueri), and Case metadata
+        self._render_tab_map()
+        self._render_tab_statistics()
+        if hasattr(self, "_current_exp_case_id") and self._current_exp_case_id:
+            self._display_explorer_case_events(self._current_exp_case_id)
 
     def _update_f02_durations(self, ov: OverviewResult) -> None:
         p = self.f02_precision

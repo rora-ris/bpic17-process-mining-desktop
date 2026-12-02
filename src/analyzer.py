@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
-from .core import INVALID_RESOURCE_STRINGS, EventLogContext, is_valid_activity, is_valid_resource
+from .core import (
+    INVALID_RESOURCE_STRINGS,
+    EventLogContext,
+    ValidationReport,
+    is_valid_activity,
+    is_valid_resource,
+)
 
 
 def format_duration_human(days: float) -> str:
@@ -730,3 +736,668 @@ def analyze_exercise_11_22(
         evidence_events_df=qual_sub,
         excluded_case_ids=[str(x) for x in reverse_only_cases],
     )
+
+
+# ======================================================================
+# DISCO-STYLE EXPLORATION METRICS (SIMPLE DFG, VARIANTS, RESOURCES, TIMELINE, GENERIC FILTER)
+# ======================================================================
+@dataclass
+class DfgResult:
+    """Simple Directly-Follows Graph (DFG) without process discovery miners."""
+
+    nodes: List[Dict[str, Any]]
+    edges: List[Dict[str, Any]]
+    start_edges: Dict[str, int]
+    end_edges: Dict[str, int]
+    max_node_freq: int
+    max_edge_freq: int
+    max_edge_hours: float
+
+
+@dataclass
+class VariantsResult:
+    """Process trace variants ordered descending by frequency."""
+
+    variants_df: pd.DataFrame
+    case_variant_map: Dict[str, str]
+    total_variants: int
+
+
+@dataclass
+class ResourceStatsResult:
+    """Resource-level workload statistics (supporting F05 & 11.18 exploration)."""
+
+    resource_df: pd.DataFrame
+    total_valid_resources: int
+    total_valid_resource_events: int
+    missing_resource_events: int
+
+
+@dataclass
+class TimelineStatsResult:
+    """Precomputed histogram & time-series buckets for Statistics -> Ringkasan charts."""
+
+    time_labels: List[str]
+    events_over_time: List[int]
+    active_cases_over_time: List[int]
+    events_per_case_labels: List[str]
+    events_per_case_counts: List[int]
+    duration_labels: List[str]
+    duration_counts: List[int]
+    variant_curve_labels: List[str]
+    variant_curve_counts: List[int]
+    resource_top_labels: List[str]
+    resource_top_counts: List[int]
+
+
+@dataclass
+class GenericFilterResult:
+    """Result of evaluating a user-configured process filter rule (Section 12)."""
+
+    rule_type: str
+    rule_description: str
+    matching_case_count: int
+    total_cases_denominator: int
+    matching_percentage: float
+    mean_duration_days: float
+    case_summary_df: pd.DataFrame
+    highlight_activity_a: str = ""
+    highlight_activity_b: str = ""
+
+
+def compute_dfg_data(ctx: EventLogContext) -> DfgResult:
+    """Computes a simple Directly-Follows Graph (nodes, edges, frequencies, mean duration)."""
+    df = ctx.df
+    cs = ctx.case_summary_df
+    act_df = ctx.activity_freq_df
+
+    if df.empty or act_df.empty:
+        return DfgResult(nodes=[], edges=[], start_edges={}, end_edges={}, max_node_freq=1, max_edge_freq=1, max_edge_hours=1.0)
+
+    start_counts = cs["first_activity"].astype(str).value_counts().to_dict() if not cs.empty else {}
+    end_counts = cs["last_activity"].astype(str).value_counts().to_dict() if not cs.empty else {}
+
+    nodes: List[Dict[str, Any]] = []
+    act_sorted = act_df.sort_values(by=["event_count", "activity"], ascending=[False, True]).reset_index(drop=True)
+    for rank_idx, row in enumerate(act_sorted.itertuples(index=False)):
+        act_name = str(row.activity)
+        nodes.append({
+            "activity": act_name,
+            "event_count": int(row.event_count),
+            "case_count": int(row.case_count),
+            "event_pct": float(row.event_pct),
+            "case_pct": float(row.case_pct),
+            "start_count": int(start_counts.get(act_name, 0)),
+            "end_count": int(end_counts.get(act_name, 0)),
+            "rank": rank_idx + 1,
+        })
+
+    max_node_freq = max((n["event_count"] for n in nodes), default=1)
+
+    # Sort copy only if non-contiguous traces exist
+    if ctx._case_slices is not None:
+        work_df = df
+    else:
+        sort_cols = ["case:concept:name", "time:timestamp"]
+        if "_trace_pos" in df.columns:
+            sort_cols = ["case:concept:name", "_trace_pos"]
+        work_df = df.sort_values(sort_cols, kind="mergesort")
+
+    if len(work_df) < 2:
+        return DfgResult(
+            nodes=nodes,
+            edges=[],
+            start_edges={str(k): int(v) for k, v in start_counts.items()},
+            end_edges={str(k): int(v) for k, v in end_counts.items()},
+            max_node_freq=max_node_freq,
+            max_edge_freq=1,
+            max_edge_hours=1.0,
+        )
+
+    cid_codes, _ = pd.factorize(work_df["case:concept:name"], sort=False)
+    act_codes, act_uniques = pd.factorize(work_df["concept:name"], sort=False)
+    n_act = max(len(act_uniques), 1)
+
+    same_case = cid_codes[:-1] == cid_codes[1:]
+    if not np.any(same_case):
+        edges: List[Dict[str, Any]] = []
+    else:
+        ts_next = work_df["time:timestamp"].iloc[1:].reset_index(drop=True)
+        ts_curr = work_df["time:timestamp"].iloc[:-1].reset_index(drop=True)
+        dt_hours = ((ts_next - ts_curr).dt.total_seconds().fillna(0.0).to_numpy() / 3600.0)
+        dt_hours = np.maximum(dt_hours, 0.0)
+
+        src_c = act_codes[:-1][same_case].astype(np.int64)
+        dst_c = act_codes[1:][same_case].astype(np.int64)
+        pair_key = src_c * n_act + dst_c
+
+        trans_df = pd.DataFrame({
+            "pair": pair_key,
+            "cid": cid_codes[:-1][same_case],
+            "dt": dt_hours[same_case],
+        })
+        agg = (
+            trans_df.groupby("pair", sort=False)
+            .agg(
+                frequency=("dt", "size"),
+                case_count=("cid", "nunique"),
+                mean_hours=("dt", "mean"),
+                median_hours=("dt", "median"),
+            )
+            .sort_values(by=["frequency", "case_count"], ascending=[False, False])
+            .reset_index()
+        )
+
+        act_names = [str(x) for x in act_uniques]
+        edges = []
+        for rank_idx, r in enumerate(agg.itertuples(index=False)):
+            p_val = int(r.pair)
+            s_idx, d_idx = divmod(p_val, n_act)
+            edges.append({
+                "source": act_names[s_idx],
+                "target": act_names[d_idx],
+                "frequency": int(r.frequency),
+                "case_count": int(r.case_count),
+                "mean_duration_hours": float(r.mean_hours),
+                "median_duration_hours": float(r.median_hours),
+                "rank": rank_idx + 1,
+            })
+
+    max_edge_freq = max((e["frequency"] for e in edges), default=1)
+    max_edge_hours = max((e["mean_duration_hours"] for e in edges), default=1.0)
+    if max_edge_hours <= 0:
+        max_edge_hours = 1.0
+
+    return DfgResult(
+        nodes=nodes,
+        edges=edges,
+        start_edges={str(k): int(v) for k, v in start_counts.items()},
+        end_edges={str(k): int(v) for k, v in end_counts.items()},
+        max_node_freq=max_node_freq,
+        max_edge_freq=max_edge_freq,
+        max_edge_hours=max_edge_hours,
+    )
+
+
+def compute_variants_data(ctx: EventLogContext) -> VariantsResult:
+    """Computes trace variants sorted descending by case frequency."""
+    df = ctx.df
+    cs = ctx.case_summary_df
+    if df.empty or cs.empty:
+        empty_df = pd.DataFrame(columns=[
+            "variant_name", "case_count", "percentage", "mean_duration_days", "mean_events", "trace_signature", "sample_case_id"
+        ])
+        return VariantsResult(variants_df=empty_df, case_variant_map={}, total_variants=0)
+
+    total_cases = len(cs)
+    act_codes, act_uniques = pd.factorize(df["concept:name"], sort=False)
+    act_names = [str(x) for x in act_uniques]
+
+    sig_to_cases: Dict[bytes, List[str]] = {}
+    case_sig_pairs: List[Tuple[str, bytes]] = []
+
+    if ctx._case_slices is not None:
+        for cid, (s, e) in ctx._case_slices.items():
+            seq_bytes = act_codes[s:e].astype(np.int32).tobytes()
+            sig_to_cases.setdefault(seq_bytes, []).append(cid)
+            case_sig_pairs.append((cid, seq_bytes))
+    else:
+        sort_cols = ["case:concept:name", "_trace_pos"] if "_trace_pos" in df.columns else ["case:concept:name", "time:timestamp"]
+        work_df = df.sort_values(sort_cols, kind="mergesort")
+        w_codes, w_uniques = pd.factorize(work_df["concept:name"], sort=False)
+        act_names = [str(x) for x in w_uniques]
+        w_cids = work_df["case:concept:name"].astype(str).to_numpy()
+        # Split on case boundaries
+        boundaries = np.flatnonzero(w_cids[1:] != w_cids[:-1]) + 1
+        starts = np.concatenate(([0], boundaries))
+        ends = np.concatenate((boundaries, [len(w_cids)]))
+        for s, e in zip(starts, ends):
+            cid = str(w_cids[s])
+            seq_bytes = w_codes[s:e].astype(np.int32).tobytes()
+            sig_to_cases.setdefault(seq_bytes, []).append(cid)
+            case_sig_pairs.append((cid, seq_bytes))
+
+    # Sort unique variants by frequency desc, then sample case_id for determinism
+    sorted_sigs = sorted(sig_to_cases.items(), key=lambda kv: (-len(kv[1]), kv[1][0]))
+    dur_map = cs["duration_days"].to_dict()
+    ev_map = cs["event_count"].to_dict()
+
+    sig_to_name: Dict[bytes, str] = {}
+    rows: List[Dict[str, Any]] = []
+    for idx_v, (seq_bytes, cids_list) in enumerate(sorted_sigs, start=1):
+        v_name = f"Variant {idx_v}"
+        sig_to_name[seq_bytes] = v_name
+        cnt = len(cids_list)
+        pct = (cnt / total_cases * 100.0) if total_cases > 0 else 0.0
+        mean_dur = float(np.mean([dur_map.get(c, 0.0) for c in cids_list]))
+        mean_ev = float(np.mean([ev_map.get(c, 0) for c in cids_list]))
+
+        seq_arr = np.frombuffer(seq_bytes, dtype=np.int32)
+        if len(seq_arr) <= 12:
+            sig_str = " -> ".join(act_names[int(i)] for i in seq_arr)
+        else:
+            head_s = " -> ".join(act_names[int(i)] for i in seq_arr[:6])
+            tail_s = " -> ".join(act_names[int(i)] for i in seq_arr[-3:])
+            sig_str = f"{head_s} -> ... ({len(seq_arr) - 9} aktivitas) -> {tail_s}"
+
+        rows.append({
+            "variant_name": v_name,
+            "case_count": cnt,
+            "percentage": pct,
+            "mean_duration_days": mean_dur,
+            "mean_events": mean_ev,
+            "trace_length": int(len(seq_arr)),
+            "trace_signature": sig_str,
+            "sample_case_id": cids_list[0],
+        })
+
+    case_variant_map = {cid: sig_to_name[seq_b] for cid, seq_b in case_sig_pairs}
+    variants_df = pd.DataFrame(rows)
+    return VariantsResult(
+        variants_df=variants_df,
+        case_variant_map=case_variant_map,
+        total_variants=len(rows),
+    )
+
+
+def compute_resource_stats(ctx: EventLogContext) -> ResourceStatsResult:
+    """Computes workload breakdown per valid org:resource (F05 & 11.18 exploration)."""
+    df = ctx.df
+    if df.empty or not ctx.report.has_resource or "org:resource" not in df.columns:
+        empty_df = pd.DataFrame(columns=[
+            "resource", "event_count", "complete_event_count", "case_count", "percentage", "top_activity"
+        ])
+        return ResourceStatsResult(
+            resource_df=empty_df,
+            total_valid_resources=0,
+            total_valid_resource_events=0,
+            missing_resource_events=len(df),
+        )
+
+    res_series = df["org:resource"]
+    uniq_res = res_series.unique()
+    valid_vals = [v for v in uniq_res if is_valid_resource(v)]
+    valid_mask = res_series.isin(valid_vals)
+    valid_df = df[valid_mask]
+    missing_cnt = int(len(df) - len(valid_df))
+
+    if valid_df.empty:
+        empty_df = pd.DataFrame(columns=[
+            "resource", "event_count", "complete_event_count", "case_count", "percentage", "top_activity"
+        ])
+        return ResourceStatsResult(
+            resource_df=empty_df,
+            total_valid_resources=0,
+            total_valid_resource_events=0,
+            missing_resource_events=missing_cnt,
+        )
+
+    res_clean = valid_df["org:resource"].astype(str).str.strip()
+    work = pd.DataFrame({
+        "resource": res_clean.to_numpy(),
+        "case_id": valid_df["case:concept:name"].to_numpy(),
+        "activity": valid_df["concept:name"].astype(str).to_numpy(),
+    })
+
+    if "lifecycle:transition" in valid_df.columns:
+        comp_mask = valid_df["lifecycle:transition"].astype(str).str.strip().str.lower() == "complete"
+        work["is_complete"] = comp_mask.to_numpy(dtype=np.int64)
+    else:
+        work["is_complete"] = 1
+
+    agg = (
+        work.groupby("resource", sort=False)
+        .agg(
+            event_count=("activity", "size"),
+            complete_event_count=("is_complete", "sum"),
+            case_count=("case_id", "nunique"),
+        )
+        .sort_values(by=["event_count", "resource"], ascending=[False, True])
+        .reset_index()
+    )
+
+    # Top activity per resource
+    act_counts = work.groupby(["resource", "activity"], sort=False).size().reset_index(name="cnt")
+    top_acts = (
+        act_counts.sort_values(by=["cnt", "activity"], ascending=[False, True])
+        .drop_duplicates(subset=["resource"])
+        .set_index("resource")["activity"]
+        .to_dict()
+    )
+
+    total_valid_ev = int(len(valid_df))
+    agg["percentage"] = (agg["event_count"] / max(total_valid_ev, 1)) * 100.0
+    agg["top_activity"] = agg["resource"].map(top_acts).fillna("—")
+
+    return ResourceStatsResult(
+        resource_df=agg,
+        total_valid_resources=int(len(agg)),
+        total_valid_resource_events=total_valid_ev,
+        missing_resource_events=missing_cnt,
+    )
+
+
+def compute_timeline_stats(
+    ctx: EventLogContext,
+    variants_res: Optional[VariantsResult] = None,
+    resource_res: Optional[ResourceStatsResult] = None,
+) -> TimelineStatsResult:
+    """Precomputes binned series for Disco Statistics -> Ringkasan interactive charts."""
+    df = ctx.df
+    cs = ctx.case_summary_df
+
+    if df.empty or cs.empty:
+        return TimelineStatsResult([], [], [], [], [], [], [], [], [], [], [])
+
+    # 1. Events over time & Active cases over time (40 bins)
+    n_bins = 40
+    ts_ev = pd.to_datetime(df["time:timestamp"], utc=True, errors="coerce").dropna()
+    time_labels: List[str] = []
+    ev_over_time: List[int] = []
+    active_cases_over_time: List[int] = []
+
+    if not ts_ev.empty:
+        t_min = ts_ev.min()
+        t_max = ts_ev.max()
+        min_s = t_min.timestamp()
+        max_s = max(t_max.timestamp(), min_s + 1.0)
+        ev_sec = (ts_ev - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds().to_numpy()
+        counts_ev, bin_edges = np.histogram(ev_sec, bins=n_bins, range=(min_s, max_s))
+        ev_over_time = [int(c) for c in counts_ev]
+
+        c_start_ts = pd.to_datetime(cs["start_timestamp"], utc=True, errors="coerce")
+        c_end_ts = pd.to_datetime(cs["end_timestamp"], utc=True, errors="coerce")
+        c_start_s = (c_start_ts - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds().fillna(min_s).to_numpy()
+        c_end_s = (c_end_ts - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds().fillna(max_s).to_numpy()
+
+        for b_i in range(n_bins):
+            b_lo = bin_edges[b_i]
+            b_hi = bin_edges[b_i + 1]
+            dt_mid = pd.to_datetime(b_lo, unit="s", utc=True)
+            time_labels.append(dt_mid.strftime("%Y-%m-%d"))
+            active_cnt = int(np.sum((c_start_s <= b_hi) & (c_end_s >= b_lo)))
+            active_cases_over_time.append(active_cnt)
+
+    # 2. Events per case histogram
+    ev_counts_arr = cs["event_count"].to_numpy(dtype=float)
+    max_ev_c = max(float(np.max(ev_counts_arr)), 2.0)
+    n_ev_bins = min(20, max(int(max_ev_c), 5))
+    c_hist, c_edges = np.histogram(ev_counts_arr, bins=n_ev_bins, range=(0.0, max_ev_c))
+    epc_labels = [f"{int(round(c_edges[i]))}-{int(round(c_edges[i + 1]))}" for i in range(len(c_hist))]
+    epc_counts = [int(x) for x in c_hist]
+
+    # 3. Case duration histogram (days)
+    dur_arr = cs["duration_days"].to_numpy(dtype=float)
+    max_d = max(float(np.max(dur_arr)), 10.0)
+    d_hist, d_edges = np.histogram(dur_arr, bins=20, range=(0.0, max_d))
+    dur_labels = [f"{int(round(d_edges[i]))}h" for i in range(len(d_hist))]
+    dur_counts = [int(x) for x in d_hist]
+
+    # 4. Top variants curve
+    if variants_res is None:
+        variants_res = compute_variants_data(ctx)
+    v_top = variants_res.variants_df.head(20)
+    var_labels = v_top["variant_name"].astype(str).tolist() if not v_top.empty else []
+    var_counts = [int(x) for x in v_top["case_count"].tolist()] if not v_top.empty else []
+
+    # 5. Top resources utilization
+    if resource_res is None:
+        resource_res = compute_resource_stats(ctx)
+    r_top = resource_res.resource_df.head(15)
+    res_labels = r_top["resource"].astype(str).tolist() if not r_top.empty else []
+    res_counts = [int(x) for x in r_top["event_count"].tolist()] if not r_top.empty else []
+
+    return TimelineStatsResult(
+        time_labels=time_labels,
+        events_over_time=ev_over_time,
+        active_cases_over_time=active_cases_over_time,
+        events_per_case_labels=epc_labels,
+        events_per_case_counts=epc_counts,
+        duration_labels=dur_labels,
+        duration_counts=dur_counts,
+        variant_curve_labels=var_labels,
+        variant_curve_counts=var_counts,
+        resource_top_labels=res_labels,
+        resource_top_counts=res_counts,
+    )
+
+
+def evaluate_custom_filter(
+    ctx: EventLogContext,
+    rule_type: str,
+    activity_a: str,
+    activity_b: Optional[str] = None,
+    min_count: int = 2,
+    complete_only: bool = True,
+    min_days: float = 0.0,
+    max_days: float = 99999.0,
+    variants_res: Optional[VariantsResult] = None,
+) -> GenericFilterResult:
+    """Evaluates generic interactive process filters (Disco-style Filters & Section 12).
+
+    Supported rule_type:
+      - "contains": Case contains activity_a at least once.
+      - "endpoint": Last event in trace equals activity_a.
+      - "repeated_complete": activity_a occurs >= min_count times (optionally complete-only).
+      - "same_resource": activity_a occurs >= min_count times by the SAME valid org:resource.
+      - "eventually_follows": activity_a precedes activity_b at trace position i < j.
+      - "performance": Case duration between min_days and max_days.
+      - "top_variants": Cases belonging to top min_count most frequent variants.
+    """
+    df = ctx.df
+    cs = ctx.case_summary_df
+    total_cases = len(cs)
+    case_col = "case:concept:name"
+    act_col = "concept:name"
+
+    if total_cases == 0 or (not activity_a and rule_type not in ("performance", "top_variants")):
+        empty_cs = cs.iloc[0:0].copy()
+        empty_cs["detail_note"] = []
+        return GenericFilterResult(rule_type, "Belum ada filter", 0, total_cases, 0.0, 0.0, empty_cs)
+
+    matched_ids: List[str] = []
+    notes_map: Dict[str, str] = {}
+    rule_desc = ""
+
+    if rule_type == "contains":
+        sub = df[df[act_col] == activity_a]
+        if complete_only and ctx.report.has_lifecycle and "lifecycle:transition" in sub.columns:
+            sub = sub[sub["lifecycle:transition"].astype(str).str.strip().str.lower() == "complete"]
+        counts = sub.groupby(case_col, sort=False).size()
+        matched_ids = [str(x) for x in counts.index.tolist()]
+        notes_map = {str(cid): f"{int(cnt)}x muncul" for cid, cnt in counts.items()}
+        lc_txt = " (status complete)" if (complete_only and ctx.report.has_lifecycle) else " (semua lifecycle)"
+        rule_desc = f"Contains Filter: Case memuat aktivitas '{activity_a}'{lc_txt}."
+
+    elif rule_type == "endpoint":
+        matched_mask = cs["last_activity"].astype(str) == activity_a
+        matched_ids = cs.index[matched_mask].astype(str).tolist()
+        notes_map = {cid: f"Event akhir: {activity_a}" for cid in matched_ids}
+        rule_desc = f"Endpoint Filter: Event TERAKHIR pada trace adalah '{activity_a}'."
+
+    elif rule_type == "repeated_complete":
+        sub = df[df[act_col] == activity_a]
+        if complete_only and ctx.report.has_lifecycle and "lifecycle:transition" in sub.columns:
+            sub = sub[sub["lifecycle:transition"].astype(str).str.strip().str.lower() == "complete"]
+        counts = sub.groupby(case_col, sort=False).size()
+        qual = counts[counts >= max(int(min_count), 1)]
+        matched_ids = [str(x) for x in qual.index.tolist()]
+        notes_map = {str(cid): f"{int(cnt)}x" for cid, cnt in qual.items()}
+        lc_txt = "complete " if (complete_only and ctx.report.has_lifecycle) else ""
+        rule_desc = f"Repeated Activity Filter: '{activity_a}' {lc_txt}terjadi minimal {min_count}x dalam satu case."
+
+    elif rule_type == "same_resource":
+        if not ctx.report.has_resource or "org:resource" not in df.columns:
+            matched_ids = []
+            rule_desc = f"Same Resource Filter: Kolom org:resource tidak tersedia pada log."
+        else:
+            sub = df[df[act_col] == activity_a]
+            if complete_only and ctx.report.has_lifecycle and "lifecycle:transition" in sub.columns:
+                sub = sub[sub["lifecycle:transition"].astype(str).str.strip().str.lower() == "complete"]
+            valid_res = [v for v in sub["org:resource"].unique() if is_valid_resource(v)]
+            sub_v = sub[sub["org:resource"].isin(valid_res)].copy()
+            if not sub_v.empty:
+                sub_v["_r"] = sub_v["org:resource"].astype(str).str.strip()
+                grp = sub_v.groupby([case_col, "_r"], sort=False).size()
+                qual = grp[grp >= max(int(min_count), 1)]
+                for (cid, res_id), cnt in qual.items():
+                    cid_s = str(cid)
+                    if cid_s not in notes_map:
+                        matched_ids.append(cid_s)
+                        notes_map[cid_s] = f"{res_id} ({int(cnt)}x)"
+            rule_desc = (
+                f"Same Resource Filter: '{activity_a}' diselesaikan >= {min_count}x oleh org:resource yang SAMA."
+            )
+
+    elif rule_type == "eventually_follows":
+        act_b = activity_b or activity_a
+        sub = df[df[act_col].isin([activity_a, act_b])]
+        if "_trace_pos" not in sub.columns:
+            sub = sub.copy()
+            sub["_trace_pos"] = np.arange(len(sub))
+        first_a = sub[sub[act_col] == activity_a].groupby(case_col, sort=False)["_trace_pos"].min()
+        last_b = sub[sub[act_col] == act_b].groupby(case_col, sort=False)["_trace_pos"].max()
+        common = first_a.index.intersection(last_b.index)
+        if len(common) > 0:
+            valid = first_a.loc[common] < last_b.loc[common]
+            qual_idx = common[valid]
+            matched_ids = [str(x) for x in qual_idx.tolist()]
+            for cid in qual_idx:
+                cid_s = str(cid)
+                notes_map[cid_s] = f"Pos {int(first_a.loc[cid])} -> {int(last_b.loc[cid])}"
+        rule_desc = (
+            f"Eventually Follows Filter: '{activity_a}' muncul sebelum '{act_b}' (posisi i < j dalam trace)."
+        )
+
+    elif rule_type == "performance":
+        lo = float(min_days)
+        hi = float(max_days) if float(max_days) >= lo else 999999.0
+        durs = cs["duration_days"]
+        qual_mask = (durs >= lo) & (durs <= hi)
+        matched_ids = cs.index[qual_mask].astype(str).tolist()
+        for cid in matched_ids:
+            notes_map[cid] = f"{float(durs.loc[cid]):.2f} hari".replace(".", ",")
+        rule_desc = (
+            f"Performance Filter: Durasi case antara {lo:.1f} sampai {hi:.1f} hari."
+        )
+
+    elif rule_type == "top_variants":
+        k_top = max(int(min_count), 1)
+        vr = variants_res or compute_variants_data(ctx)
+        top_names = set(vr.variants_df.head(k_top)["variant_name"].astype(str).tolist())
+        matched_ids = [cid for cid, vname in vr.case_variant_map.items() if vname in top_names]
+        for cid in matched_ids:
+            notes_map[cid] = vr.case_variant_map[cid]
+        rule_desc = (
+            f"Variation Filter: Top {k_top} varian proses teratas ({len(top_names)} varian unik)."
+        )
+
+    if matched_ids:
+        matched_cs = cs.reindex(matched_ids).reset_index(drop=True)
+        matched_cs["case_id"] = [str(x) for x in matched_ids]
+        matched_cs["detail_note"] = matched_cs["case_id"].map(notes_map).fillna("—")
+        mean_dur = float(matched_cs["duration_days"].mean())
+    else:
+        matched_cs = pd.DataFrame(columns=["case_id", "event_count", "duration_days", "first_activity", "last_activity", "detail_note"])
+        mean_dur = 0.0
+
+    cnt = len(matched_ids)
+    pct = (cnt / total_cases * 100.0) if total_cases > 0 else 0.0
+    return GenericFilterResult(
+        rule_type=rule_type,
+        rule_description=rule_desc,
+        matching_case_count=cnt,
+        total_cases_denominator=total_cases,
+        matching_percentage=pct,
+        mean_duration_days=mean_dur,
+        case_summary_df=matched_cs,
+        highlight_activity_a=activity_a,
+        highlight_activity_b=activity_b or "",
+    )
+
+
+@dataclass
+class AnimationSegment:
+    """Single normalized case transition segment for Disco-style Process Map animation."""
+
+    t0: float  # normalized [0.0, 1.0]
+    t1: float  # normalized [0.0, 1.0]
+    src: str
+    dst: str
+
+
+@dataclass
+class AnimationTimelineData:
+    """Sampled timeline segments + bounds for smooth Map token animation."""
+
+    segments: List[AnimationSegment]
+    start_time_str: str
+    end_time_str: str
+    sampled_cases: int
+
+
+def compute_dfg_animation_tokens(ctx: EventLogContext, max_cases: int = 180) -> AnimationTimelineData:
+    """Builds sampled normalized transition segments for Disco-style Map Animation."""
+    df = ctx.df
+    cs = ctx.case_summary_df
+    if df.empty or cs.empty:
+        return AnimationTimelineData([], "—", "—", 0)
+
+    cids = cs.index.astype(str).tolist()
+    if len(cids) > max_cases:
+        # Evenly sample across the timeline
+        step = max(len(cids) // max_cases, 1)
+        sampled = cids[::step][:max_cases]
+    else:
+        sampled = cids
+
+    sub = df[df["case:concept:name"].isin(sampled)].copy()
+    if sub.empty:
+        return AnimationTimelineData([], "—", "—", 0)
+
+    sort_cols = ["case:concept:name", "_trace_pos"] if "_trace_pos" in sub.columns else ["case:concept:name", "time:timestamp"]
+    sub = sub.sort_values(sort_cols, kind="mergesort")
+    ts = pd.to_datetime(sub["time:timestamp"], utc=True, errors="coerce")
+    t_min = ts.min()
+    t_max = ts.max()
+    if pd.isna(t_min) or pd.isna(t_max):
+        return AnimationTimelineData([], "—", "—", 0)
+
+    span = max((t_max - t_min).total_seconds(), 1.0)
+    rels = ((ts - t_min).dt.total_seconds().fillna(0.0) / span).to_numpy()
+    sub_cids = sub["case:concept:name"].astype(str).to_numpy()
+    sub_acts = sub["concept:name"].astype(str).to_numpy()
+
+    segments: List[AnimationSegment] = []
+    for i in range(len(sub) - 1):
+        if sub_cids[i] == sub_cids[i + 1]:
+            t0 = float(rels[i])
+            t1 = float(rels[i + 1])
+            if t1 <= t0:
+                t1 = min(1.0, t0 + 0.004)
+            segments.append(AnimationSegment(t0=t0, t1=t1, src=sub_acts[i], dst=sub_acts[i + 1]))
+
+    return AnimationTimelineData(
+        segments=segments,
+        start_time_str=t_min.strftime("%Y-%m-%d %H:%M"),
+        end_time_str=t_max.strftime("%Y-%m-%d %H:%M"),
+        sampled_cases=len(sampled),
+    )
+
+
+def build_filtered_context(ctx: EventLogContext, matched_case_ids: List[str], label: str = "") -> EventLogContext:
+    """Creates a filtered EventLogContext subset cleanly for Disco-style stackable filtering and Tahap 2 experiments."""
+    keep_set = set(str(x) for x in matched_case_ids)
+    sub_df = ctx.df[ctx.df["case:concept:name"].isin(keep_set)].copy()
+    if not sub_df.empty and "_trace_pos" in sub_df.columns:
+        sub_df = sub_df.sort_values(["case:concept:name", "_trace_pos"], kind="mergesort").reset_index(drop=True)
+    elif not sub_df.empty:
+        sub_df = sub_df.reset_index(drop=True)
+
+    rep = ctx.report
+    new_rep = replace(
+        rep,
+        total_cases=int(sub_df["case:concept:name"].nunique()) if not sub_df.empty else 0,
+        total_events=int(len(sub_df)),
+    )
+    return EventLogContext(sub_df, new_rep)
