@@ -19,6 +19,13 @@ from src.analyzer import (
     analyze_exercise_11_18,
     analyze_exercise_11_22,
     analyze_overview,
+    build_filtered_context,
+    compute_dfg_animation_tokens,
+    compute_dfg_data,
+    compute_resource_stats,
+    compute_timeline_stats,
+    compute_variants_data,
+    evaluate_custom_filter,
 )
 from src.core import load_and_validate_xes
 from src.exporter import export_all_to_directory, get_export_target_dataframe
@@ -147,7 +154,7 @@ def test_11_22_vectorized_details_and_excluded_ids(tmp_path):
 
 
 def test_gui_mainwindow_integration_and_export(tmp_path):
-    """Headless PySide6 integration test exercising all 5 tabs, dialogs, drawer, and exports."""
+    """Headless PySide6 integration test exercising all 5 Disco + Discovery tabs, dialogs, drawer, and exports."""
     app = QApplication.instance() or QApplication(sys.argv)
     xes_path = str(tmp_path / "synthetic_edge_cases.xes")
     generate_synthetic_xes_file(xes_path)
@@ -159,6 +166,11 @@ def test_gui_mainwindow_integration_and_export(tmp_path):
     r1115 = analyze_exercise_11_15(ctx)
     r1118 = analyze_exercise_11_18(ctx, res_1115=r1115)
     r1122 = analyze_exercise_11_22(ctx)
+    dfg = compute_dfg_data(ctx)
+    variants = compute_variants_data(ctx)
+    res_stats = compute_resource_stats(ctx)
+    tl_stats = compute_timeline_stats(ctx, variants_res=variants, resource_res=res_stats)
+    anim_tl = compute_dfg_animation_tokens(ctx)
     tags = _compute_case_category_tags(ov, r117, r1115, r1118, r1122)
 
     bundle = FullAnalysisBundle(
@@ -169,6 +181,11 @@ def test_gui_mainwindow_integration_and_export(tmp_path):
         ex1115=r1115,
         ex1118=r1118,
         ex1122=r1122,
+        dfg=dfg,
+        variants=variants,
+        resource_stats=res_stats,
+        timeline_stats=tl_stats,
+        anim_timeline=anim_tl,
         case_category_tags=tags,
     )
 
@@ -177,7 +194,11 @@ def test_gui_mainwindow_integration_and_export(tmp_path):
         win._on_analysis_finished(bundle)
         app.processEvents()
 
-        # Tab Data assertions
+        # Verify 5 Disco + Process Discovery tabs (no per-exercise top tabs)
+        assert [b.text() for b in win.tab_buttons] == ["Data", "Map", "Statistics", "Cases", "Discovery"]
+        assert win.body_stack.count() == 5
+
+        # Tab 0: Data assertions (preserved intact)
         assert win.card_cases.lbl_val.text() == "10"
         assert win.card_events.lbl_val.text() == "32"
         assert win.card_dur.lbl_val.text() == "6,90 hari"
@@ -191,40 +212,95 @@ def test_gui_mainwindow_integration_and_export(tmp_path):
         win.cmb_prec.setCurrentIndex(1)
         assert "6,9000 hari" in win.card_dur.lbl_val.text()
 
-        # Tab 11.7 sub-questions (full rows without truncation)
+        # Tab 1: Map (simple DFG sliders, Frekuensi vs Performa, secondary metrics, animation)
+        win._set_active_tab(1)
+        assert len(dfg.nodes) == 7
+        assert "7 dari 7 aktivitas" in win.lbl_map_counts.text()
+        win._set_map_metric("perf")
+        assert win.map_metric_mode == "perf_mean"
+        win.chk_map_secondary.setChecked(True)
+        win.slider_map_acts.setValue(60)
+        assert "60%" in win.lbl_map_acts_val.text()
+        win.slider_map_acts.setValue(100)
+        win._set_map_metric("freq")
+        assert win.map_metric_mode == "freq_event"
+        win.slider_map_anim.setValue(450)
+        assert "%" in win.lbl_map_anim_time.text()
+
+        # Tab 2: Statistics -> Ringkasan, Aktivitas, Resource, Filter & Kueri
+        win._set_active_tab(2)
+        win._select_stats_view(0)
+        assert win.lbl_gs_vals["cases"].text() == "10"
+        assert win.table_stats_sub.model().rowCount() == 10
+        win._select_stats_sub_mode("variants")
+        assert win.table_stats_sub.model().rowCount() == variants.total_variants
+        win._select_stats_chart(3)
+        assert len(win.stats_chart._values) > 0
+
+        win._select_stats_view(1)  # Aktivitas
+        assert win.table_stats_acts.model().rowCount() == 7
+
+        win._select_stats_view(2)  # Resource
+        assert win.table_stats_res.model().rowCount() == res_stats.total_valid_resources
+
+        # Statistics -> Filter & Kueri (Bab 11 presets + excluded toggles + generic & Disco filters)
+        win._select_stats_view(3)
         for sub_code, expected_rows in (("11.7 A", 10), ("11.7 B", 10), ("11.7 C", 4), ("11.7 D", 1), ("11.7 E", 2)):
-            win._select_117_sub(sub_code)
-            assert win.table_117.model().rowCount() == expected_rows
+            win._select_query_preset(sub_code)
+            assert win.table_query_cases.model().rowCount() == expected_rows
 
-        # Tab 11.15 & 11.18 + excluded toggle
-        win._select_1518_sub("11.15")
-        assert win.table_1518.model().rowCount() == 3
-        win.chk_show_excluded_1518.setChecked(True)
-        assert win.table_1518.model().rowCount() == 1
-        win._select_1518_sub("11.18")
-        assert win.table_1518.model().rowCount() == 2  # diff resource + empty resource
-        win.chk_show_excluded_1518.setChecked(False)
-        assert win.table_1518.model().rowCount() == 1
+        win._select_query_preset("11.15")
+        assert win.table_query_cases.model().rowCount() == 3
+        win.chk_show_excluded.setChecked(True)
+        assert win.table_query_cases.model().rowCount() == 1
+        win._select_query_preset("11.18")
+        assert win.table_query_cases.model().rowCount() == 2  # diff resource + empty resource
+        win.chk_show_excluded.setChecked(False)
+        assert win.table_query_cases.model().rowCount() == 1
 
-        # Tab 11.22
-        assert win.table_22.model().rowCount() == 1
-        assert "Ya, 1 case" in win.lbl_22_ans.text()
+        win._select_query_preset("11.22")
+        assert win.table_query_cases.model().rowCount() == 1
+        assert "Ya, 1 case" in win.lbl_q_answer.text()
 
-        # Case Explorer group filter, search, detail toggle, reset
+        # Generic Process Filter Builder (+ Filter Kustom) + Disco Performance & Variant filters
+        win._select_query_preset("custom")
+        win.cmb_custom_rule.setCurrentIndex(4)  # Eventually Follows
+        win.cmb_custom_act_a.setCurrentText("O_Cancelled")
+        win.cmb_custom_act_b.setCurrentText("O_Accepted")
+        win._run_custom_filter()
+        assert win.table_query_cases.model().rowCount() == 1
+
+        flt_res = evaluate_custom_filter(ctx, "endpoint", "O_Cancelled")
+        assert flt_res.matching_case_count == 2
+        flt_perf = evaluate_custom_filter(ctx, "performance", "", min_days=5.0, max_days=20.0)
+        assert flt_perf.matching_case_count >= 1
+        sub_ctx = build_filtered_context(ctx, flt_perf.case_summary_df["case_id"].tolist())
+        assert len(sub_ctx.case_summary_df) == flt_perf.matching_case_count
+
+        # Tab 3: Cases (3-pane Variants + Cases + Graph/Table Inspector)
+        win._set_active_tab(3)
+        assert win.table_variants.model().rowCount() == variants.total_variants + 1
         win.cmb_exp_group.setCurrentIndex(6)  # 11.22
         assert win.table_exp_cases.model().rowCount() == 1
+        win._set_case_detail_mode("table")
         win.chk_exp_detail.setChecked(True)
         assert win.table_exp_events.model().columnCount() == 5
+        win._set_case_detail_mode("graph")
+        assert win.case_graph_layout.count() >= 1
         win.exp_search.setText("CASE_08")
         win._apply_explorer_filter()
         assert win.table_exp_cases.model().rowCount() == 1
         win._on_explorer_reset()
         assert win.table_exp_cases.model().rowCount() == 10
 
-        # ChecklistDrawer manual item 10 updates header button immediately (7/10 -> 8/10 since BPIC17 & export not yet done)
+        # ChecklistDrawer navigation & item 10 check
         assert "7/10" in win.btn_checklist_chip.text()
         win.drawer.checkboxes[9].setChecked(True)
         assert "8/10" in win.btn_checklist_chip.text()
+        win._on_navigate_query_from_drawer("11.15")
+        assert win.body_stack.currentIndex() == 2
+        assert win.stats_stack.currentIndex() == 3
+        assert win.selected_query_code == "11.15"
 
         # Dialog instantiation checks
         dlg_dur = CaseDurationDialog(ov.case_table, win)
