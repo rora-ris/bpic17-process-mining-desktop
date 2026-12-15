@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import networkx as nx
 import numpy as np
 import pandas as pd
 from PySide6.QtCore import (
@@ -38,9 +39,11 @@ from PySide6.QtGui import (
     QColor,
     QCursor,
     QFont,
+    QFontMetrics,
     QIcon,
     QPainter,
     QPainterPath,
+    QPalette,
     QPen,
     QPolygonF,
 )
@@ -65,6 +68,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListView,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -246,8 +250,13 @@ QLineEdit, QComboBox {{
     color: {TEXT_PRIMARY};
     border: 1px solid #CBD5E1;
     border-radius: 8px;
-    padding: 6px 10px;
+    padding: 6px 12px;
     font-size: 13px;
+}}
+
+QComboBox {{
+    combobox-popup: 0;
+    padding-right: 26px;
 }}
 
 QLineEdit:focus, QComboBox:focus {{
@@ -256,16 +265,25 @@ QLineEdit:focus, QComboBox:focus {{
 
 QComboBox::drop-down {{
     border: none;
-    padding-right: 8px;
+    width: 24px;
+    padding-right: 4px;
 }}
 
 QComboBox QAbstractItemView {{
     background-color: {BG_CARD};
     color: {TEXT_PRIMARY};
-    border: 1px solid {BORDER};
+    border: 1px solid #CBD5E1;
+    border-radius: 6px;
     selection-background-color: {SELECTION_BG};
     selection-color: {SELECTION_TEXT};
     padding: 4px;
+    outline: 0px;
+}}
+
+QComboBox QAbstractItemView::item {{
+    min-height: 28px;
+    padding: 4px 12px;
+    border-radius: 4px;
 }}
 
 QRadioButton {{
@@ -816,6 +834,67 @@ class StripAlur(QFrame):
 # ======================================================================
 # DATA MODELS & CUSTOM GRAPHICS FOR TABLES / CHARTS
 # ======================================================================
+_SORT_NUM_RE = re.compile(r"^\s*(.*?)(\d+)\s*$")
+
+
+def _natural_sort_key(val: Any) -> Tuple[int, Any, str]:
+    """Produces consistent ascending sort keys for numbers, natural labels, and strings."""
+    if val is None:
+        return (3, 0.0, "")
+    if isinstance(val, (int, float, np.integer, np.floating)):
+        fval = float(val)
+        if math.isnan(fval):
+            return (3, 0.0, "")
+        return (0, fval, "")
+    s = str(val).strip()
+    if not s or s == "—":
+        return (3, 0.0, "")
+    # Variant N / natural trailing number
+    m = _SORT_NUM_RE.match(s)
+    if m and m.group(1) and not any(ch in m.group(1) for ch in (",", ".", "-", ":")):
+        return (1, m.group(1).lower(), f"{int(m.group(2)):012d}")
+    return (2, s.lower(), s)
+
+
+def _setup_combo_box(cmb: QComboBox, min_width: int = 0) -> None:
+    """Applies macOS-clean popup styling (no black container bar, no clipped labels)."""
+    view = QListView(cmb)
+    view.setUniformItemSizes(True)
+    pal = view.palette()
+    pal.setColor(QPalette.Base, QColor(BG_CARD))
+    pal.setColor(QPalette.Window, QColor(BG_CARD))
+    pal.setColor(QPalette.Text, QColor(TEXT_PRIMARY))
+    pal.setColor(QPalette.Highlight, QColor(SELECTION_BG))
+    pal.setColor(QPalette.HighlightedText, QColor(SELECTION_TEXT))
+    view.setPalette(pal)
+    cmb.setView(view)
+    cmb.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+    cmb.setMaxVisibleItems(12)
+
+    fm = QFontMetrics(cmb.font())
+    widest = max((fm.horizontalAdvance(cmb.itemText(i)) for i in range(cmb.count())), default=80)
+    target_w = max(min_width, widest + 48)
+    cmb.setMinimumWidth(target_w)
+    view.setMinimumWidth(max(target_w, widest + 56))
+    cont = view.parentWidget()
+    if cont is not None:
+        cont_pal = cont.palette()
+        cont_pal.setColor(QPalette.Window, QColor(BG_CARD))
+        cont_pal.setColor(QPalette.Base, QColor(BG_CARD))
+        cont.setPalette(cont_pal)
+        cont.setStyleSheet(f"background-color: {BG_CARD}; border: 1px solid #CBD5E1; border-radius: 6px;")
+
+
+def _set_sortable_model(table: QTableView, model: QAbstractTableModel) -> None:
+    """Assigns a table model while preserving initial order until the user clicks a column."""
+    table.setSortingEnabled(False)
+    table.setModel(model)
+    hh = table.horizontalHeader()
+    hh.setSortIndicatorShown(True)
+    hh.setSortIndicator(-1, Qt.AscendingOrder)
+    table.setSortingEnabled(True)
+
+
 class VirtualColumnTableModel(QAbstractTableModel):
     """Zero-copy virtual Qt TableModel backed by columnar arrays/lists for 31,509+ rows."""
 
@@ -826,15 +905,28 @@ class VirtualColumnTableModel(QAbstractTableModel):
         formatters: Optional[List[Optional[Callable[[Any], str]]]] = None,
         tooltips_col0: Optional[Sequence[Any]] = None,
         bold_col0: bool = True,
+        sort_columns: Optional[List[Optional[Sequence[Any]]]] = None,
+        pin_row0: bool = False,
         parent: Optional[QObject] = None,
     ):
         super().__init__(parent)
         self._headers = headers
-        self._columns = columns
+        self._columns: List[List[Any]] = [
+            col.tolist() if isinstance(col, np.ndarray) else list(col) for col in columns
+        ]
         self._formatters = formatters or [None] * len(headers)
-        self._tooltips_col0 = tooltips_col0
+        self._tooltips_col0: Optional[List[Any]] = (
+            tooltips_col0.tolist() if isinstance(tooltips_col0, np.ndarray) else (list(tooltips_col0) if tooltips_col0 is not None else None)
+        )
+        self._sort_columns: Optional[List[Optional[List[Any]]]] = None
+        if sort_columns is not None:
+            self._sort_columns = [
+                (sc.tolist() if isinstance(sc, np.ndarray) else list(sc)) if sc is not None else None
+                for sc in sort_columns
+            ]
         self._bold_col0 = bold_col0
-        self._row_count = len(columns[0]) if columns else 0
+        self._pin_row0 = pin_row0
+        self._row_count = len(self._columns[0]) if self._columns else 0
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         if parent.isValid():
@@ -846,6 +938,11 @@ class VirtualColumnTableModel(QAbstractTableModel):
             return 0
         return len(self._headers)
 
+    def get_cell_value(self, row: int, col: int = 0) -> Any:
+        if 0 <= row < self._row_count and 0 <= col < len(self._columns):
+            return self._columns[col][row]
+        return None
+
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.DisplayRole) -> Any:
         if orientation == Qt.Horizontal:
             if role == Qt.DisplayRole and 0 <= section < len(self._headers):
@@ -853,6 +950,34 @@ class VirtualColumnTableModel(QAbstractTableModel):
             if role == Qt.TextAlignmentRole:
                 return int(Qt.AlignLeft | Qt.AlignVCenter)
         return None
+
+    def sort(self, column: int, order: Qt.SortOrder = Qt.AscendingOrder) -> None:
+        if column < 0 or column >= len(self._columns) or self._row_count <= 1:
+            return
+        src_col = (
+            self._sort_columns[column]
+            if (self._sort_columns is not None and column < len(self._sort_columns) and self._sort_columns[column] is not None)
+            else self._columns[column]
+        )
+        start_idx = 1 if (self._pin_row0 and self._row_count > 1) else 0
+        indices = list(range(start_idx, self._row_count))
+        reverse = (order == Qt.DescendingOrder)
+        indices.sort(key=lambda idx: _natural_sort_key(src_col[idx]), reverse=reverse)
+        perm = ([0] + indices) if start_idx == 1 else indices
+
+        self.layoutAboutToBeChanged.emit()
+        self._columns = [[col[i] for i in perm] for col in self._columns]
+        if self._tooltips_col0 is not None:
+            self._tooltips_col0 = [self._tooltips_col0[i] for i in perm]
+        if self._sort_columns is not None:
+            self._sort_columns = [
+                ([sc[i] for i in perm] if sc is not None else None) for sc in self._sort_columns
+            ]
+        self._reorder_extras(perm)
+        self.layoutChanged.emit()
+
+    def _reorder_extras(self, perm: List[int]) -> None:
+        pass
 
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         if not index.isValid():
@@ -1149,6 +1274,8 @@ class BarColumnTableModel(VirtualColumnTableModel):
         formatters: Optional[List[Optional[Callable[[Any], str]]]] = None,
         tooltips_col0: Optional[Sequence[Any]] = None,
         bold_col0: bool = True,
+        sort_columns: Optional[List[Optional[Sequence[Any]]]] = None,
+        pin_row0: bool = False,
         parent: Optional[QObject] = None,
     ):
         super().__init__(
@@ -1157,9 +1284,16 @@ class BarColumnTableModel(VirtualColumnTableModel):
             formatters=formatters,
             tooltips_col0=tooltips_col0,
             bold_col0=bold_col0,
+            sort_columns=sort_columns,
+            pin_row0=pin_row0,
             parent=parent,
         )
-        self._ratios_by_col = ratios_by_col or {}
+        self._ratios_by_col = {k: list(v) for k, v in (ratios_by_col or {}).items()}
+
+    def _reorder_extras(self, perm: List[int]) -> None:
+        self._ratios_by_col = {
+            k: [vals[i] for i in perm] for k, vals in self._ratios_by_col.items()
+        }
 
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
         if role == Qt.UserRole + 1 and index.isValid():
@@ -1457,6 +1591,15 @@ class DfgGraphicsView(QGraphicsView):
         self.resetTransform()
         self.scale(scale, scale)
 
+    def fit_to_view(self) -> int:
+        sr = self._scene.sceneRect()
+        if sr.isEmpty():
+            return self._zoom_pct
+        self.fitInView(sr.adjusted(-16, -16, 16, 16), Qt.KeepAspectRatio)
+        pct = max(25, min(200, int(round(self.transform().m11() * 100.0))))
+        self._zoom_pct = pct
+        return pct
+
     def render_dfg(
         self,
         dfg: Optional[DfgResult],
@@ -1500,10 +1643,13 @@ class DfgGraphicsView(QGraphicsView):
                     connected.add(e["source"])
                     connected.add(e["target"])
 
-        adj: Dict[str, List[str]] = {}
+        # Step 1: Weighted cycle-breaking DFS from top start activities (strongest edges stay forward)
+        adj_weighted: Dict[str, List[Dict[str, Any]]] = {}
         for e in vis_edges:
             if e["source"] != e["target"]:
-                adj.setdefault(e["source"], []).append(e["target"])
+                adj_weighted.setdefault(e["source"], []).append(e)
+        for src in adj_weighted:
+            adj_weighted[src].sort(key=lambda e: (-int(e["frequency"]), e["target"]))
 
         start_seeds = sorted(
             [n["activity"] for n in vis_nodes if n["start_count"] > 0],
@@ -1512,39 +1658,288 @@ class DfgGraphicsView(QGraphicsView):
         if not start_seeds and vis_nodes:
             start_seeds = [vis_nodes[0]["activity"]]
 
-        levels: Dict[str, int] = {}
-        queue: List[Tuple[str, int]] = [(s, 0) for s in start_seeds[:3]]
-        for s in start_seeds[:3]:
-            levels[s] = 0
-        q_idx = 0
-        while q_idx < len(queue):
-            curr, lvl = queue[q_idx]
-            q_idx += 1
-            for nxt in adj.get(curr, []):
-                if nxt not in levels:
-                    levels[nxt] = min(lvl + 1, 14)
-                    queue.append((nxt, levels[nxt]))
+        visited_dfs: set = set()
+        on_stack: set = set()
+        back_pairs: set = set()
 
-        max_assigned = max(levels.values(), default=0)
+        def _dfs_cycle(u: str) -> None:
+            visited_dfs.add(u)
+            on_stack.add(u)
+            for e in adj_weighted.get(u, []):
+                v = e["target"]
+                if v in on_stack:
+                    back_pairs.add((u, v))
+                elif v not in visited_dfs:
+                    _dfs_cycle(v)
+            on_stack.remove(u)
+
+        for s in start_seeds:
+            if s not in visited_dfs:
+                _dfs_cycle(s)
         for n in vis_nodes:
-            if n["activity"] not in levels:
-                max_assigned += 1
-                levels[n["activity"]] = min(max_assigned, 14)
+            act = n["activity"]
+            if act not in visited_dfs:
+                _dfs_cycle(act)
 
-        rows_by_lvl: Dict[int, List[str]] = {}
-        for act, lvl in levels.items():
-            rows_by_lvl.setdefault(lvl, []).append(act)
+        dag = nx.DiGraph()
+        for n in vis_nodes:
+            dag.add_node(n["activity"])
+        for e in vis_edges:
+            u, v = e["source"], e["target"]
+            if u != v and (u, v) not in back_pairs:
+                dag.add_edge(u, v)
 
-        visual_rows: List[List[str]] = []
-        for lvl in sorted(rows_by_lvl.keys()):
-            acts = sorted(rows_by_lvl[lvl], key=lambda a: (-node_info[a]["event_count"], a))
-            for k in range(0, len(acts), 4):
-                visual_rows.append(acts[k:k + 4])
+        # Step 2: Longest-path topological layering so clinical flow progresses cleanly downward
+        levels: Dict[str, int] = {}
+        for u in nx.topological_sort(dag):
+            preds = list(dag.predecessors(u))
+            levels[u] = min(16, max((levels[p] + 1 for p in preds), default=0))
 
-        node_w, node_h = 200.0, 48.0
-        col_gap, row_gap = 56.0, 74.0
+        max_lvl = max(levels.values(), default=0)
+
+        # Step 3: Insert dummy corridor slots on skip-edges spanning >= 2 layers so arrows
+        # curve through empty gaps rather than cutting right across intermediate boxes.
+        route_dag = nx.DiGraph()
+        for n in vis_nodes:
+            route_dag.add_node(n["activity"])
+        skip_chains: Dict[Tuple[str, str], List[str]] = {}
+        dummy_lvl: Dict[str, int] = {}
+        dummy_idx = 0
+
+        for u, v in list(dag.edges()):
+            lu, lv = levels[u], levels[v]
+            if lv - lu <= 1:
+                route_dag.add_edge(u, v)
+            else:
+                chain: List[str] = []
+                prev = u
+                for sl in range(lu + 1, lv):
+                    did = f"__DFG_D_{dummy_idx}"
+                    dummy_idx += 1
+                    route_dag.add_node(did)
+                    route_dag.add_edge(prev, did)
+                    dummy_lvl[did] = sl
+                    chain.append(did)
+                    prev = did
+                route_dag.add_edge(prev, v)
+                skip_chains[(u, v)] = chain
+
+        layers: Dict[int, List[str]] = {L: [] for L in range(max_lvl + 1)}
+        for act, L in levels.items():
+            layers[L].append(act)
+        for did, L in dummy_lvl.items():
+            layers[L].append(did)
+        for L in layers:
+            layers[L].sort(
+                key=lambda nid: (
+                    1 if nid in dummy_lvl else 0,
+                    -node_info[nid]["event_count"] if nid in node_info else 0,
+                    nid,
+                )
+            )
+
+        # Step 4: 8-pass Barycenter crossing reduction across all layers (including dummy lanes)
+        for _ in range(8):
+            for L in range(1, max_lvl + 1):
+                prev_pos = {nid: idx for idx, nid in enumerate(layers[L - 1])}
+                cur_pos = {nid: idx for idx, nid in enumerate(layers[L])}
+
+                def _bary_fwd(nid: str) -> Tuple[float, int, str]:
+                    preds = [p for p in route_dag.predecessors(nid) if p in prev_pos]
+                    if not preds:
+                        return (float(cur_pos.get(nid, 0)), 1 if nid in dummy_lvl else 0, nid)
+                    return (sum(prev_pos[p] for p in preds) / len(preds), 1 if nid in dummy_lvl else 0, nid)
+
+                layers[L].sort(key=_bary_fwd)
+
+            for L in range(max_lvl - 1, -1, -1):
+                next_pos = {nid: idx for idx, nid in enumerate(layers[L + 1])}
+                cur_pos = {nid: idx for idx, nid in enumerate(layers[L])}
+
+                def _bary_bwd(nid: str) -> Tuple[float, int, str]:
+                    succs = [s for s in route_dag.successors(nid) if s in next_pos]
+                    if not succs:
+                        return (float(cur_pos.get(nid, 0)), 1 if nid in dummy_lvl else 0, nid)
+                    return (sum(next_pos[s] for s in succs) / len(succs), 1 if nid in dummy_lvl else 0, nid)
+
+                layers[L].sort(key=_bary_bwd)
+
+        # Step 4: Smooth X-stream coordinate assignment (Farhan-style multi-branch waterfall)
+        # Prevents single-node tiers from collapsing into a single vertical pillar at x=0.
+        node_w, node_h = 188.0, 48.0
+        dummy_w = 24.0
+        col_gap, row_gap = 36.0, 86.0
+
+        # Build edge weight lookup for barycenter coordinate pulling
+        edge_freq_map: Dict[Tuple[str, str], int] = {
+            (e["source"], e["target"]): max(int(e["frequency"]), 1)
+            for e in vis_edges if e["source"] != e["target"]
+        }
+
+        visual_rows: List[List[str]] = [layers[L] for L in range(max_lvl + 1)]
+        item_w = {nid: (node_w if nid in node_info else dummy_w) for L in range(max_lvl + 1) for nid in layers[L]}
+
+        def _resolve_row_overlaps(row_ids: List[str], x_dict: Dict[str, float]) -> None:
+            if len(row_ids) <= 1:
+                return
+            ordered = sorted(row_ids, key=lambda nid: (x_dict.get(nid, 0.0), nid))
+            for k in range(1, len(ordered)):
+                prev_id, cur_id = ordered[k - 1], ordered[k]
+                min_dist = (item_w[prev_id] + item_w[cur_id]) / 2.0 + col_gap
+                if x_dict[cur_id] < x_dict[prev_id] + min_dist:
+                    x_dict[cur_id] = x_dict[prev_id] + min_dist
+            # Re-balance slightly around average so right-pushes don't drift monotonically rightward
+            avg_before = sum(x_dict[nid] for nid in row_ids) / len(row_ids)
+            span_center = (x_dict[ordered[0]] + x_dict[ordered[-1]]) / 2.0
+            shift = avg_before - span_center
+            for nid in ordered:
+                x_dict[nid] += shift
+            # Final strict left-to-right guarantee after re-centering
+            for k in range(1, len(ordered)):
+                prev_id, cur_id = ordered[k - 1], ordered[k]
+                min_dist = (item_w[prev_id] + item_w[cur_id]) / 2.0 + col_gap
+                if x_dict[cur_id] < x_dict[prev_id] + min_dist:
+                    x_dict[cur_id] = x_dict[prev_id] + min_dist
+
+        coord_x: Dict[str, float] = {}
+        # Initialize Layer 0 roots spread cleanly across X streams
+        l0 = layers.get(0, [])
+        slot0 = node_w + col_gap + 28.0
+        for idx0, nid in enumerate(l0):
+            coord_x[nid] = (idx0 - (len(l0) - 1) / 2.0) * slot0
+
+        # Top-down stream propagation with sibling fan-out
+        for L in range(1, max_lvl + 1):
+            row_ids = layers[L]
+            # Group children by primary parent to fan out branching cleanly (e.g. Admission IC & NC)
+            sib_offsets: Dict[str, float] = {}
+            by_parent: Dict[str, List[str]] = {}
+            for nid in row_ids:
+                preds = [p for p in route_dag.predecessors(nid) if p in coord_x]
+                if preds:
+                    best_p = max(preds, key=lambda p: edge_freq_map.get((p, nid), 1))
+                    by_parent.setdefault(best_p, []).append(nid)
+            for parent_id, children in by_parent.items():
+                if len(children) > 1:
+                    children.sort(key=lambda c: (-edge_freq_map.get((parent_id, c), 1), c))
+                    step_s = node_w * 0.85 + col_gap
+                    for ci, cid in enumerate(children):
+                        sib_offsets[cid] = (ci - (len(children) - 1) / 2.0) * step_s
+
+            for idx_r, nid in enumerate(row_ids):
+                preds = [p for p in route_dag.predecessors(nid) if p in coord_x]
+                if preds:
+                    ws = [float(edge_freq_map.get((p, nid), 1)) for p in preds]
+                    wsum = max(sum(ws), 1.0)
+                    wx = sum(coord_x[p] * w for p, w in zip(preds, ws)) / wsum
+                    coord_x[nid] = wx + sib_offsets.get(nid, 0.0)
+                else:
+                    coord_x[nid] = (idx_r - (len(row_ids) - 1) / 2.0) * (node_w + col_gap)
+            _resolve_row_overlaps(row_ids, coord_x)
+
+        # Iterative X relaxation (pull connected chains vertically along independent X streams)
+        for _ in range(6):
+            for L in range(max_lvl - 1, -1, -1):
+                for nid in layers[L]:
+                    succs = [s for s in route_dag.successors(nid) if s in coord_x]
+                    preds = [p for p in route_dag.predecessors(nid) if p in coord_x]
+                    if succs:
+                        ws = [float(edge_freq_map.get((nid, s), 1)) for s in succs]
+                        sx = sum(coord_x[s] * w for s, w in zip(succs, ws)) / max(sum(ws), 1.0)
+                        coord_x[nid] = (0.45 * coord_x[nid] + 0.55 * sx) if not preds else (0.35 * coord_x[nid] + 0.35 * sx + 0.30 * (sum(coord_x[p] for p in preds) / len(preds)))
+                _resolve_row_overlaps(layers[L], coord_x)
+
+            for L in range(1, max_lvl + 1):
+                for nid in layers[L]:
+                    preds = [p for p in route_dag.predecessors(nid) if p in coord_x]
+                    succs = [s for s in route_dag.successors(nid) if s in coord_x]
+                    if preds:
+                        ws = [float(edge_freq_map.get((p, nid), 1)) for p in preds]
+                        px = sum(coord_x[p] * w for p, w in zip(preds, ws)) / max(sum(ws), 1.0)
+                        coord_x[nid] = (0.45 * coord_x[nid] + 0.55 * px) if not succs else (0.35 * coord_x[nid] + 0.40 * px + 0.25 * (sum(coord_x[s] for s in succs) / len(succs)))
+                _resolve_row_overlaps(layers[L], coord_x)
+
+        # Re-center the whole X span neatly around 0.0
+        if coord_x:
+            all_left = min(coord_x[k] - item_w[k] / 2.0 for k in coord_x)
+            all_right = max(coord_x[k] + item_w[k] / 2.0 for k in coord_x)
+            shift_center = -(all_left + all_right) / 2.0
+            for k in coord_x:
+                coord_x[k] += shift_center
+
+        # Position activity boxes first so Mulai Log / Selesai Log align with weighted stream centers
         positions: Dict[str, QRectF] = {}
-        start_rect = QRectF(-65.0, 20.0, 130.0, 32.0)
+        dummy_centers: Dict[str, QPointF] = {}
+        y_cursor = 112.0
+        for row_items in visual_rows:
+            if not row_items:
+                continue
+            for item_id in row_items:
+                cx_i = coord_x.get(item_id, 0.0)
+                if item_id in node_info:
+                    act = item_id
+                    ny = y_cursor
+                    nx_left = cx_i - node_w / 2.0
+                    positions[act] = QRectF(nx_left, ny, node_w, node_h)
+
+                    info = node_info[act]
+                    ratio = info["event_count"] / max(dfg.max_node_freq, 1)
+                    is_match = bool(search_query.strip()) and (search_query.strip().lower() in act.lower())
+
+                    if is_match:
+                        bg, bd, tc = QColor(BLUE_LINK), QColor(NAVY), QColor("#FFFFFF")
+                    elif ratio >= 0.65:
+                        bg, bd, tc = QColor(NAVY), QColor(NAVY), QColor("#FFFFFF")
+                    elif ratio >= 0.25:
+                        bg, bd, tc = QColor(BLUE_BG), QColor(BLUE_BORDER), QColor(TEXT_PRIMARY)
+                    else:
+                        bg, bd, tc = QColor(BG_CARD), QColor("#CBD5E1"), QColor(TEXT_PRIMARY)
+
+                    disp_act = act if len(act) <= 23 else f"{act[:21]}…"
+                    if metric_mode == "freq_case":
+                        sub_lbl = f"{fmt_int(info['case_count'])} case ({fmt_num(info['case_pct'], 1)}%)"
+                    else:
+                        sub_lbl = f"{fmt_int(info['event_count'])} ev ({fmt_int(info['case_count'])} case)"
+                    if show_secondary and metric_mode in ("perf_mean", "perf_median"):
+                        sub_lbl = f"{fmt_int(info['event_count'])} ev | S:{fmt_int(info['start_count'])} E:{fmt_int(info['end_count'])}"
+                    item = _DfgNodeItem(
+                        act, nx_left, ny, node_w, node_h, bg, bd, tc, disp_act, sub_lbl,
+                        on_click_cb=lambda a: self.node_selected.emit(a),
+                    )
+                    item.setToolTip(
+                        f"{act}\nEvent: {fmt_int(info['event_count'])}\nCase unik: {fmt_int(info['case_count'])}\n"
+                        f"Mulai di sini: {fmt_int(info['start_count'])} | Akhir di sini: {fmt_int(info['end_count'])}"
+                    )
+                    self._scene.addItem(item)
+                    self._node_items[act] = item
+                    self._node_centers[act] = positions[act].center()
+                else:
+                    dummy_centers[item_id] = QPointF(cx_i, y_cursor + node_h / 2.0)
+            y_cursor += node_h + row_gap
+
+        max_start_edges = 6 if len(vis_nodes) <= 20 else 3
+        max_end_edges = 8 if len(vis_nodes) <= 20 else 3
+        start_acts = [
+            a for a in sorted(vis_set, key=lambda a: -node_info[a]["start_count"])[:max_start_edges]
+            if node_info[a]["start_count"] > 0 and a in positions
+        ]
+        end_acts = [
+            a for a in sorted(vis_set, key=lambda a: -node_info[a]["end_count"])[:max_end_edges]
+            if node_info[a]["end_count"] > 0 and a in positions
+        ]
+
+        if start_acts:
+            sw = [float(node_info[a]["start_count"]) for a in start_acts]
+            start_cx = sum(positions[a].center().x() * w for a, w in zip(start_acts, sw)) / max(sum(sw), 1.0)
+        else:
+            start_cx = 0.0
+        if end_acts:
+            ew = [float(node_info[a]["end_count"]) for a in end_acts]
+            end_cx = sum(positions[a].center().x() * w for a, w in zip(end_acts, ew)) / max(sum(ew), 1.0)
+        else:
+            end_cx = 0.0
+
+        start_rect = QRectF(start_cx - 68.0, 20.0, 136.0, 34.0)
         self._scene.addItem(
             _DfgNodeItem(
                 "__START__", start_rect.x(), start_rect.y(), start_rect.width(), start_rect.height(),
@@ -1552,50 +1947,7 @@ class DfgGraphicsView(QGraphicsView):
             )
         )
 
-        y_cursor = 96.0
-        for row_acts in visual_rows:
-            n_row = len(row_acts)
-            total_w = n_row * node_w + max(n_row - 1, 0) * col_gap
-            x_start = -total_w / 2.0
-            for c_idx, act in enumerate(row_acts):
-                nx = x_start + c_idx * (node_w + col_gap)
-                ny = y_cursor
-                positions[act] = QRectF(nx, ny, node_w, node_h)
-
-                info = node_info[act]
-                ratio = info["event_count"] / max(dfg.max_node_freq, 1)
-                is_match = bool(search_query.strip()) and (search_query.strip().lower() in act.lower())
-
-                if is_match:
-                    bg, bd, tc = QColor(BLUE_LINK), QColor(NAVY), QColor("#FFFFFF")
-                elif ratio >= 0.65:
-                    bg, bd, tc = QColor(NAVY), QColor(NAVY), QColor("#FFFFFF")
-                elif ratio >= 0.25:
-                    bg, bd, tc = QColor(BLUE_BG), QColor(BLUE_BORDER), QColor(TEXT_PRIMARY)
-                else:
-                    bg, bd, tc = QColor(BG_CARD), QColor("#CBD5E1"), QColor(TEXT_PRIMARY)
-
-                disp_act = act if len(act) <= 24 else f"{act[:22]}…"
-                if metric_mode == "freq_case":
-                    sub_lbl = f"{fmt_int(info['case_count'])} case ({fmt_num(info['case_pct'], 1)}%)"
-                else:
-                    sub_lbl = f"{fmt_int(info['event_count'])} ev ({fmt_int(info['case_count'])} case)"
-                if show_secondary and metric_mode in ("perf_mean", "perf_median"):
-                    sub_lbl = f"{fmt_int(info['event_count'])} ev | S:{fmt_int(info['start_count'])} E:{fmt_int(info['end_count'])}"
-                item = _DfgNodeItem(
-                    act, nx, ny, node_w, node_h, bg, bd, tc, disp_act, sub_lbl,
-                    on_click_cb=lambda a: self.node_selected.emit(a),
-                )
-                item.setToolTip(
-                    f"{act}\nEvent: {fmt_int(info['event_count'])}\nCase unik: {fmt_int(info['case_count'])}\n"
-                    f"Mulai di sini: {fmt_int(info['start_count'])} | Akhir di sini: {fmt_int(info['end_count'])}"
-                )
-                self._scene.addItem(item)
-                self._node_items[act] = item
-                self._node_centers[act] = positions[act].center()
-            y_cursor += node_h + row_gap
-
-        end_rect = QRectF(-65.0, y_cursor + 6.0, 130.0, 32.0)
+        end_rect = QRectF(end_cx - 68.0, y_cursor + 24.0, 136.0, 34.0)
         self._scene.addItem(
             _DfgNodeItem(
                 "__END__", end_rect.x(), end_rect.y(), end_rect.width(), end_rect.height(),
@@ -1603,83 +1955,311 @@ class DfgGraphicsView(QGraphicsView):
             )
         )
 
-        for act in sorted(vis_set, key=lambda a: -node_info[a]["start_count"])[:3]:
+        # Keep collision rects of all boxes & terminal pills so edge labels never cover boxes or overlap
+        avoid_rects: List[QRectF] = [start_rect.adjusted(-4, -4, 4, 4), end_rect.adjusted(-4, -4, 4, 4)]
+        avoid_rects.extend(r.adjusted(-4, -4, 4, 4) for r in positions.values())
+        placed_labels: List[QRectF] = []
+
+        min_box_x = min((r.left() for r in positions.values()), default=-120.0)
+        max_box_x = max((r.right() for r in positions.values()), default=120.0)
+        mid_graph_x = (min_box_x + max_box_x) / 2.0
+        outer_lane_left = 0
+        outer_lane_right = 0
+
+        start_acts.sort(key=lambda a: positions[a].center().x())
+        for si, act in enumerate(start_acts):
             cnt = node_info[act]["start_count"]
-            if cnt > 0 and act in positions:
-                self._draw_arrow_edge(
-                    QPointF(start_rect.center().x(), start_rect.bottom()),
-                    QPointF(positions[act].center().x(), positions[act].top()),
-                    fmt_int(cnt), QColor(GREEN), 1.4, dashed=True, label_t=0.42,
+            lvl_a = levels.get(act, 0)
+            if lvl_a <= 2:
+                spread = (si - (len(start_acts) - 1) / 2.0) * 18.0
+                p1 = QPointF(start_rect.center().x() + spread, start_rect.bottom())
+                p2 = QPointF(positions[act].center().x(), positions[act].top())
+                bow = 55.0 if lvl_a == 2 else 0.0
+                c1 = QPointF(p1.x() + bow, p1.y() + (p2.y() - p1.y()) * 0.42)
+                c2 = QPointF(p2.x() + bow, p2.y() - (p2.y() - p1.y()) * 0.42)
+                self._draw_bezier_edge(
+                    p1, c1, c2, p2, fmt_int(cnt), QColor(GREEN), 1.4, dashed=True,
+                    tooltip=f"Mulai di {act}: {fmt_int(cnt)} case",
+                    avoid_rects=avoid_rects, placed_labels=placed_labels,
+                )
+            else:
+                # Sweep around the outer open side so deep start jumps never cut through intermediate tiers
+                use_right = positions[act].center().x() >= start_rect.center().x()
+                if use_right:
+                    rail_x = max(positions[act].right(), start_rect.right()) + 72.0 + outer_lane_right * 28.0
+                    outer_lane_right += 1
+                    p1 = QPointF(start_rect.right(), start_rect.center().y())
+                    p2 = QPointF(positions[act].right(), positions[act].center().y())
+                else:
+                    rail_x = min(positions[act].left(), start_rect.left()) - 72.0 - outer_lane_left * 28.0
+                    outer_lane_left += 1
+                    p1 = QPointF(start_rect.left(), start_rect.center().y())
+                    p2 = QPointF(positions[act].left(), positions[act].center().y())
+                self._draw_outer_loop_edge(
+                    p1, rail_x, p2, fmt_int(cnt), QColor(GREEN), 1.4, dashed=True,
+                    tooltip=f"Mulai di {act}: {fmt_int(cnt)} case",
+                    avoid_rects=avoid_rects, placed_labels=placed_labels,
                 )
 
-        for act in sorted(vis_set, key=lambda a: -node_info[a]["end_count"])[:3]:
+        end_acts.sort(key=lambda a: positions[a].center().x())
+        for ei, act in enumerate(end_acts):
             cnt = node_info[act]["end_count"]
-            if cnt > 0 and act in positions:
-                self._draw_arrow_edge(
-                    QPointF(positions[act].center().x(), positions[act].bottom()),
-                    QPointF(end_rect.center().x(), end_rect.top()),
-                    fmt_int(cnt), QColor(TEXT_MUTED), 1.4, dashed=True, label_t=0.58,
+            lvl_a = levels.get(act, 0)
+            if lvl_a >= max(max_lvl - 2, 0):
+                spread = (ei - (len(end_acts) - 1) / 2.0) * 14.0
+                p1 = QPointF(positions[act].center().x(), positions[act].bottom())
+                p2 = QPointF(end_rect.center().x() + spread, end_rect.top())
+                c1 = QPointF(p1.x(), p1.y() + (p2.y() - p1.y()) * 0.45)
+                c2 = QPointF(p2.x(), p2.y() - (p2.y() - p1.y()) * 0.45)
+                self._draw_bezier_edge(
+                    p1, c1, c2, p2, fmt_int(cnt), QColor(TEXT_MUTED), 1.35, dashed=True,
+                    tooltip=f"Selesai di {act}: {fmt_int(cnt)} case",
+                    avoid_rects=avoid_rects, placed_labels=placed_labels,
                 )
+            else:
+                use_left = positions[act].center().x() <= mid_graph_x
+                if use_left:
+                    rail_x = min_box_x - 42.0 - outer_lane_left * 28.0
+                    outer_lane_left += 1
+                    p1 = QPointF(positions[act].left(), positions[act].center().y())
+                    p2 = QPointF(end_rect.left(), end_rect.center().y())
+                else:
+                    rail_x = max_box_x + 42.0 + outer_lane_right * 28.0
+                    outer_lane_right += 1
+                    p1 = QPointF(positions[act].right(), positions[act].center().y())
+                    p2 = QPointF(end_rect.right(), end_rect.center().y())
+                self._draw_outer_loop_edge(
+                    p1, rail_x, p2, fmt_int(cnt), QColor(TEXT_MUTED), 1.35, dashed=True,
+                    tooltip=f"Selesai di {act}: {fmt_int(cnt)} case",
+                    avoid_rects=avoid_rects, placed_labels=placed_labels,
+                )
+
+        # Pair detection: bidirectional neighbors (<= 2 layers apart) render as crisp opposing bowed twin curves!
+        vis_pair_set = {(e["source"], e["target"]) for e in vis_edges}
+        out_ports: Dict[str, List[Tuple[float, int]]] = {}
+        in_ports: Dict[str, List[Tuple[float, int]]] = {}
+
+        forward_indices: List[int] = []
+        twin_loop_indices: List[int] = []
+        left_loop_indices: List[Tuple[float, int]] = []
+        right_loop_indices: List[Tuple[float, int]] = []
+        same_row_loops: List[int] = []
+        self_loops: List[int] = []
 
         for e_idx, e in enumerate(vis_edges):
             src, dst = e["source"], e["target"]
             if src not in positions or dst not in positions:
                 continue
+            if src == dst:
+                self_loops.append(e_idx)
+                continue
             r_src, r_dst = positions[src], positions[dst]
+            is_fwd = dag.has_edge(src, dst) and (r_dst.top() > r_src.bottom() - 4.0)
+            has_twin = (dst, src) in vis_pair_set
+            lvl_diff = abs(levels.get(src, 0) - levels.get(dst, 0))
+            if is_fwd:
+                forward_indices.append(e_idx)
+                chain = skip_chains.get((src, dst), [])
+                first_x = dummy_centers[chain[0]].x() if chain and chain[0] in dummy_centers else r_dst.center().x()
+                last_x = dummy_centers[chain[-1]].x() if chain and chain[-1] in dummy_centers else r_src.center().x()
+                out_ports.setdefault(src, []).append((first_x, e_idx))
+                in_ports.setdefault(dst, []).append((last_x, e_idx))
+            elif has_twin and lvl_diff <= 2:
+                twin_loop_indices.append(e_idx)
+            elif abs(r_src.center().y() - r_dst.center().y()) < 8.0:
+                same_row_loops.append(e_idx)
+            elif lvl_diff <= 2 and abs(r_src.center().x() - r_dst.center().x()) <= node_w * 2.2:
+                twin_loop_indices.append(e_idx)
+            else:
+                span_y = abs(r_src.center().y() - r_dst.center().y())
+                avg_x = (r_src.center().x() + r_dst.center().x()) / 2.0
+                if avg_x <= mid_graph_x:
+                    left_loop_indices.append((span_y, e_idx))
+                else:
+                    right_loop_indices.append((span_y, e_idx))
 
+        out_offset_x: Dict[int, float] = {}
+        in_offset_x: Dict[int, float] = {}
+        for act, pairs in out_ports.items():
+            if len(pairs) > 1:
+                pairs.sort(key=lambda t: t[0])
+                span = min(node_w * 0.66, (len(pairs) - 1) * 18.0)
+                for k, (_, idx_e) in enumerate(pairs):
+                    out_offset_x[idx_e] = ((k / (len(pairs) - 1)) - 0.5) * span
+        for act, pairs in in_ports.items():
+            if len(pairs) > 1:
+                pairs.sort(key=lambda t: t[0])
+                span = min(node_w * 0.66, (len(pairs) - 1) * 18.0)
+                for k, (_, idx_e) in enumerate(pairs):
+                    in_offset_x[idx_e] = ((k / (len(pairs) - 1)) - 0.5) * span
+
+        def _edge_style(e: Dict[str, Any]) -> Tuple[str, QColor, float]:
             if metric_mode in ("perf", "perf_mean"):
                 hrs = float(e["mean_duration_hours"])
                 ratio = hrs / max(dfg.max_edge_hours, 1e-6)
                 lbl = format_wait_duration(hrs * 3600.0)
                 if show_secondary:
                     lbl = f"{lbl} ({fmt_int(int(e['frequency']))})"
-                edge_col = QColor(RED if ratio >= 0.65 else ("#B45309" if ratio >= 0.30 else NAVY))
+                col = QColor(RED if ratio >= 0.65 else ("#B45309" if ratio >= 0.30 else NAVY))
             elif metric_mode == "perf_median":
                 hrs = float(e["median_duration_hours"])
                 ratio = hrs / max(dfg.max_edge_hours, 1e-6)
                 lbl = f"med {format_wait_duration(hrs * 3600.0)}"
                 if show_secondary:
                     lbl = f"{lbl} ({fmt_int(int(e['frequency']))})"
-                edge_col = QColor(RED if ratio >= 0.65 else ("#B45309" if ratio >= 0.30 else NAVY))
+                col = QColor(RED if ratio >= 0.65 else ("#B45309" if ratio >= 0.30 else NAVY))
             elif metric_mode == "freq_case":
                 c_freq = int(e["case_count"])
                 ratio = c_freq / max(dfg.max_edge_freq, 1)
                 lbl = f"{fmt_int(c_freq)} c"
                 if show_secondary:
                     lbl = f"{lbl} ({format_wait_duration(float(e['mean_duration_hours']) * 3600.0)})"
-                edge_col = QColor(NAVY if ratio >= 0.50 else ("#334155" if ratio >= 0.15 else "#64748B"))
+                col = QColor(NAVY if ratio >= 0.50 else ("#334155" if ratio >= 0.15 else "#64748B"))
             else:
                 freq = int(e["frequency"])
                 ratio = freq / max(dfg.max_edge_freq, 1)
                 lbl = fmt_int(freq)
                 if show_secondary:
                     lbl = f"{lbl} ({format_wait_duration(float(e['mean_duration_hours']) * 3600.0)})"
-                edge_col = QColor(NAVY if ratio >= 0.50 else ("#334155" if ratio >= 0.15 else "#64748B"))
+                col = QColor(NAVY if ratio >= 0.50 else ("#334155" if ratio >= 0.15 else "#64748B"))
+            return lbl, col, 1.4 + min(ratio, 1.0) * 3.8
 
-            width = 1.4 + min(ratio, 1.0) * 3.8
-            lbl_t = 0.34 + (e_idx % 4) * 0.11
-            if src == dst:
-                p1, p2 = QPointF(r_src.right(), r_src.center().y() - 10), QPointF(r_src.right(), r_src.center().y() + 10)
-                c1, c2 = QPointF(r_src.right() + 46, r_src.center().y() - 26), QPointF(r_src.right() + 46, r_src.center().y() + 26)
-                path_drawn = self._draw_bezier_edge(p1, c1, c2, p2, lbl, edge_col, width, label_t=0.5, tooltip=f"{src} -> {dst}\n{lbl}")
-            elif r_dst.top() >= r_src.bottom() - 4:
-                offset_x = ((e_idx % 3) - 1) * 12.0
-                p1, p2 = QPointF(r_src.center().x() + offset_x, r_src.bottom()), QPointF(r_dst.center().x() + offset_x, r_dst.top())
-                dy = max(p2.y() - p1.y(), 30.0)
-                c1, c2 = QPointF(p1.x(), p1.y() + dy * 0.45), QPointF(p2.x(), p2.y() - dy * 0.45)
-                path_drawn = self._draw_bezier_edge(p1, c1, c2, p2, lbl, edge_col, width, label_t=lbl_t, tooltip=f"{src} -> {dst}\n{lbl}")
+        # Draw forward edges (oppositely bowed gently when paired with a reverse edge like Leucocytes <-> CRP)
+        for e_idx in forward_indices:
+            e = vis_edges[e_idx]
+            src, dst = e["source"], e["target"]
+            r_src, r_dst = positions[src], positions[dst]
+            lbl, edge_col, width = _edge_style(e)
+            has_twin = (dst, src) in vis_pair_set and abs(levels.get(src, 0) - levels.get(dst, 0)) <= 2
+            p1 = QPointF(r_src.center().x() + out_offset_x.get(e_idx, 0.0), r_src.bottom())
+            p2 = QPointF(r_dst.center().x() + in_offset_x.get(e_idx, 0.0), r_dst.top())
+            chain = skip_chains.get((src, dst), [])
+            wps = [dummy_centers[d] for d in chain if d in dummy_centers]
+            if has_twin and not wps:
+                # Bend forward leg cleanly to the left (-30px) so the return leg takes the right (+30px)
+                dx_f, dy_f = p2.x() - p1.x(), p2.y() - p1.y()
+                dist_f = max(math.hypot(dx_f, dy_f), 1.0)
+                nx_n, ny_n = -dy_f / dist_f, dx_f / dist_f
+                bend = 28.0
+                c1 = QPointF(p1.x() + dx_f * 0.30 + nx_n * bend, p1.y() + dy_f * 0.30 + ny_n * bend)
+                c2 = QPointF(p1.x() + dx_f * 0.70 + nx_n * bend, p1.y() + dy_f * 0.70 + ny_n * bend)
+                path_drawn = self._draw_bezier_edge(
+                    p1, c1, c2, p2, lbl, edge_col, width,
+                    tooltip=f"{src} -> {dst}\n{lbl}",
+                    avoid_rects=avoid_rects, placed_labels=placed_labels,
+                )
             else:
-                side = -1.0 if (e_idx % 2 == 0) else 1.0
-                p1 = QPointF(r_src.left() if side < 0 else r_src.right(), r_src.center().y())
-                p2 = QPointF(r_dst.left() if side < 0 else r_dst.right(), r_dst.center().y())
-                bulge = side * (72.0 + (e_idx % 4) * 18.0)
-                c1, c2 = QPointF(p1.x() + bulge, p1.y()), QPointF(p2.x() + bulge, p2.y())
-                path_drawn = self._draw_bezier_edge(p1, c1, c2, p2, lbl, edge_col, width, label_t=lbl_t, tooltip=f"{src} -> {dst} (loop)\n{lbl}")
+                path_drawn = self._draw_routed_bezier_edge(
+                    p1, wps, p2, lbl, edge_col, width,
+                    tooltip=f"{src} -> {dst}\n{lbl}",
+                    avoid_rects=avoid_rects, placed_labels=placed_labels,
+                )
             self._edge_paths[(src, dst)] = path_drawn
 
-        bounds = self._scene.itemsBoundingRect().adjusted(-80, -30, 80, 40)
+        # Twin / short upward return edges (clean opposite bow beside the forward curve, e.g. CRP -> Leucocytes)
+        for t_idx, e_idx in enumerate(twin_loop_indices):
+            e = vis_edges[e_idx]
+            src, dst = e["source"], e["target"]
+            r_src, r_dst = positions[src], positions[dst]
+            lbl, edge_col, width = _edge_style(e)
+            has_fwd_twin = (dst, src) in vis_pair_set
+            if has_fwd_twin:
+                p1 = QPointF(r_src.center().x() + 14.0, r_src.top())
+                p2 = QPointF(r_dst.center().x() + 14.0, r_dst.bottom())
+                dx_t, dy_t = p2.x() - p1.x(), p2.y() - p1.y()
+                dist_t = max(math.hypot(dx_t, dy_t), 1.0)
+                nx_t, ny_t = -dy_t / dist_t, dx_t / dist_t
+                bend = 34.0
+                c1 = QPointF(p1.x() + dx_t * 0.30 + nx_t * bend, p1.y() + dy_t * 0.30 + ny_t * bend)
+                c2 = QPointF(p1.x() + dx_t * 0.70 + nx_t * bend, p1.y() + dy_t * 0.70 + ny_t * bend)
+            else:
+                on_right = r_src.center().x() >= mid_graph_x
+                p1 = QPointF(r_src.right() if on_right else r_src.left(), r_src.center().y())
+                p2 = QPointF(r_dst.right() if on_right else r_dst.left(), r_dst.center().y())
+                bulge = (58.0 + (t_idx % 3) * 18.0) * (1.0 if on_right else -1.0)
+                c1 = QPointF(p1.x() + bulge, p1.y())
+                c2 = QPointF(p2.x() + bulge, p2.y())
+            path_drawn = self._draw_bezier_edge(
+                p1, c1, c2, p2, lbl, edge_col, width,
+                tooltip=f"{src} -> {dst} (loop)\n{lbl}",
+                avoid_rects=avoid_rects, placed_labels=placed_labels,
+            )
+            self._edge_paths[(src, dst)] = path_drawn
+
+        # Same-row sideways edges: compact upward bow in the row gap
+        for idx_s, e_idx in enumerate(same_row_loops):
+            e = vis_edges[e_idx]
+            src, dst = e["source"], e["target"]
+            r_src, r_dst = positions[src], positions[dst]
+            lbl, edge_col, width = _edge_style(e)
+            bow_h = 32.0 + (idx_s % 3) * 14.0
+            p1 = QPointF(r_src.center().x(), r_src.top())
+            p2 = QPointF(r_dst.center().x(), r_dst.top())
+            c1 = QPointF(p1.x(), p1.y() - bow_h)
+            c2 = QPointF(p2.x(), p2.y() - bow_h)
+            path_drawn = self._draw_bezier_edge(
+                p1, c1, c2, p2, lbl, edge_col, width,
+                tooltip=f"{src} -> {dst} (antar kolom)\n{lbl}",
+                avoid_rects=avoid_rects, placed_labels=placed_labels,
+            )
+            self._edge_paths[(src, dst)] = path_drawn
+
+        # Self-loops tightly hugging right border of the activity box
+        for e_idx in self_loops:
+            e = vis_edges[e_idx]
+            src = e["source"]
+            r_src = positions[src]
+            lbl, edge_col, width = _edge_style(e)
+            p1 = QPointF(r_src.right(), r_src.center().y() - 10.0)
+            p2 = QPointF(r_src.right(), r_src.center().y() + 10.0)
+            c1 = QPointF(r_src.right() + 44.0, r_src.center().y() - 26.0)
+            c2 = QPointF(r_src.right() + 44.0, r_src.center().y() + 26.0)
+            path_drawn = self._draw_bezier_edge(
+                p1, c1, c2, p2, lbl, edge_col, width,
+                tooltip=f"{src} -> {src}\n{lbl}",
+                avoid_rects=avoid_rects, placed_labels=placed_labels,
+            )
+            self._edge_paths[(src, src)] = path_drawn
+
+        # Multi-layer back-edges routed neatly in outer left / right parallel channels (short loops inner, long outer)
+        left_loop_indices.sort(key=lambda t: (t[0], t[1]))
+        right_loop_indices.sort(key=lambda t: (t[0], t[1]))
+
+        for lane_i, (_, e_idx) in enumerate(left_loop_indices):
+            e = vis_edges[e_idx]
+            src, dst = e["source"], e["target"]
+            r_src, r_dst = positions[src], positions[dst]
+            lbl, edge_col, width = _edge_style(e)
+            rail_x = min_box_x - 48.0 - (lane_i + outer_lane_left) * 32.0
+            exit_dy = ((lane_i % 3) - 1) * 8.0
+            p1 = QPointF(r_src.left(), r_src.center().y() + exit_dy)
+            p2 = QPointF(r_dst.left(), r_dst.center().y() - exit_dy)
+            path_drawn = self._draw_outer_loop_edge(
+                p1, rail_x, p2, lbl, edge_col, width,
+                tooltip=f"{src} -> {dst} (loop)\n{lbl}",
+                avoid_rects=avoid_rects, placed_labels=placed_labels,
+            )
+            self._edge_paths[(src, dst)] = path_drawn
+
+        for lane_i, (_, e_idx) in enumerate(right_loop_indices):
+            e = vis_edges[e_idx]
+            src, dst = e["source"], e["target"]
+            r_src, r_dst = positions[src], positions[dst]
+            lbl, edge_col, width = _edge_style(e)
+            rail_x = max_box_x + 48.0 + (lane_i + outer_lane_right) * 32.0
+            exit_dy = ((lane_i % 3) - 1) * 8.0
+            p1 = QPointF(r_src.right(), r_src.center().y() + exit_dy)
+            p2 = QPointF(r_dst.right(), r_dst.center().y() - exit_dy)
+            path_drawn = self._draw_outer_loop_edge(
+                p1, rail_x, p2, lbl, edge_col, width,
+                tooltip=f"{src} -> {dst} (loop)\n{lbl}",
+                avoid_rects=avoid_rects, placed_labels=placed_labels,
+            )
+            self._edge_paths[(src, dst)] = path_drawn
+
+        bounds = self._scene.itemsBoundingRect().adjusted(-60, -28, 60, 36)
         self._scene.setSceneRect(bounds)
-        self.centerOn(0.0, 200.0)
+        self.centerOn(bounds.center().x(), bounds.top() + min(bounds.height() * 0.45, 340.0))
         return len(vis_nodes), len(vis_edges)
 
     def _draw_arrow_edge(
@@ -1696,6 +2276,68 @@ class DfgGraphicsView(QGraphicsView):
         c2 = QPointF(p2.x(), p1.y() + (p2.y() - p1.y()) * 0.55)
         self._draw_bezier_edge(p1, c1, c2, p2, label, color, width, dashed=dashed, label_t=label_t)
 
+    def _draw_routed_bezier_edge(
+        self,
+        p1: QPointF,
+        waypoints: List[QPointF],
+        p2: QPointF,
+        label: str,
+        color: QColor,
+        width: float,
+        tooltip: str = "",
+        avoid_rects: Optional[List[QRectF]] = None,
+        placed_labels: Optional[List[QRectF]] = None,
+    ) -> QPainterPath:
+        if not waypoints:
+            dy = max(p2.y() - p1.y(), 32.0)
+            c1 = QPointF(p1.x(), p1.y() + dy * 0.46)
+            c2 = QPointF(p2.x(), p2.y() - dy * 0.46)
+            return self._draw_bezier_edge(
+                p1, c1, c2, p2, label, color, width,
+                tooltip=tooltip, avoid_rects=avoid_rects, placed_labels=placed_labels,
+            )
+        pts = [p1] + waypoints + [p2]
+        path = QPainterPath(pts[0])
+        tangent_pt = pts[-2]
+        for i in range(len(pts) - 1):
+            pa, pb = pts[i], pts[i + 1]
+            dy = pb.y() - pa.y()
+            c1 = QPointF(pa.x(), pa.y() + dy * 0.48)
+            c2 = QPointF(pb.x(), pb.y() - dy * 0.48)
+            path.cubicTo(c1, c2, pb)
+            tangent_pt = c2 if math.hypot(pb.x() - c2.x(), pb.y() - c2.y()) > 2.0 else pa
+        return self._finalize_drawn_edge(
+            path, p2, tangent_pt, label, color, width, dashed=False,
+            tooltip=tooltip, avoid_rects=avoid_rects, placed_labels=placed_labels,
+        )
+
+    def _draw_outer_loop_edge(
+        self,
+        p1: QPointF,
+        rail_x: float,
+        p2: QPointF,
+        label: str,
+        color: QColor,
+        width: float,
+        dashed: bool = False,
+        tooltip: str = "",
+        avoid_rects: Optional[List[QRectF]] = None,
+        placed_labels: Optional[List[QRectF]] = None,
+    ) -> QPainterPath:
+        path = QPainterPath(p1)
+        corner1 = QPointF(rail_x, p1.y())
+        corner2 = QPointF(rail_x, p2.y())
+        path.cubicTo(QPointF((p1.x() + rail_x) * 0.5, p1.y()), corner1, QPointF(rail_x, (p1.y() + p2.y()) * 0.5 if abs(p2.y() - p1.y()) < 60 else (p1.y() + (p2.y() - p1.y()) * 0.2)))
+        mid_entry_y = (p1.y() + p2.y()) * 0.5 if abs(p2.y() - p1.y()) < 60 else (p2.y() - (p2.y() - p1.y()) * 0.2)
+        path.lineTo(QPointF(rail_x, mid_entry_y))
+        c_end1 = corner2
+        c_end2 = QPointF((p2.x() + rail_x) * 0.5, p2.y())
+        path.cubicTo(c_end1, c_end2, p2)
+        return self._finalize_drawn_edge(
+            path, p2, c_end2, label, color, width, dashed=dashed,
+            tooltip=tooltip, avoid_rects=avoid_rects, placed_labels=placed_labels,
+        )
+
     def _draw_bezier_edge(
         self,
         p1: QPointF,
@@ -1708,9 +2350,30 @@ class DfgGraphicsView(QGraphicsView):
         dashed: bool = False,
         label_t: float = 0.5,
         tooltip: str = "",
+        avoid_rects: Optional[List[QRectF]] = None,
+        placed_labels: Optional[List[QRectF]] = None,
     ) -> QPainterPath:
         path = QPainterPath(p1)
         path.cubicTo(c1, c2, p2)
+        tangent_pt = c2 if math.hypot(p2.x() - c2.x(), p2.y() - c2.y()) > 1e-4 else p1
+        return self._finalize_drawn_edge(
+            path, p2, tangent_pt, label, color, width, dashed=dashed,
+            tooltip=tooltip, avoid_rects=avoid_rects, placed_labels=placed_labels,
+        )
+
+    def _finalize_drawn_edge(
+        self,
+        path: QPainterPath,
+        p2: QPointF,
+        tangent_pt: QPointF,
+        label: str,
+        color: QColor,
+        width: float,
+        dashed: bool = False,
+        tooltip: str = "",
+        avoid_rects: Optional[List[QRectF]] = None,
+        placed_labels: Optional[List[QRectF]] = None,
+    ) -> QPainterPath:
         pen = QPen(color, width, Qt.DashLine if dashed else Qt.SolidLine, Qt.RoundCap)
         edge_item = QGraphicsPathItem(path)
         edge_item.setPen(pen)
@@ -1719,9 +2382,9 @@ class DfgGraphicsView(QGraphicsView):
             edge_item.setToolTip(tooltip)
         self._scene.addItem(edge_item)
 
-        dx, dy = p2.x() - c2.x(), p2.y() - c2.y()
+        dx, dy = p2.x() - tangent_pt.x(), p2.y() - tangent_pt.y()
         if abs(dx) < 1e-4 and abs(dy) < 1e-4:
-            dx, dy = p2.x() - p1.x(), p2.y() - p1.y()
+            dx, dy = 0.0, 1.0
         angle = math.atan2(dy, dx)
         arrow_len = 9.0
         a1 = QPointF(p2.x() - arrow_len * math.cos(angle - math.pi / 6.0), p2.y() - arrow_len * math.sin(angle - math.pi / 6.0))
@@ -1730,7 +2393,6 @@ class DfgGraphicsView(QGraphicsView):
         head_item.setZValue(3)
 
         if label:
-            pt = path.pointAtPercent(label_t)
             txt = QGraphicsSimpleTextItem(label)
             f = QFont()
             f.setPixelSize(11)
@@ -1739,12 +2401,48 @@ class DfgGraphicsView(QGraphicsView):
             txt.setBrush(QBrush(color))
             tb = txt.boundingRect()
             pill_w, pill_h = tb.width() + 10.0, tb.height() + 4.0
-            pill = QGraphicsRectItem(pt.x() - pill_w / 2.0, pt.y() - pill_h / 2.0, pill_w, pill_h)
+
+            def _pick_label_rect() -> QRectF:
+                candidates: List[Tuple[float, float]] = []
+                for t_cand in (0.50, 0.38, 0.62, 0.28, 0.72, 0.44, 0.56):
+                    pt_c = path.pointAtPercent(t_cand)
+                    candidates.append((pt_c.x(), pt_c.y()))
+                    candidates.append((pt_c.x() + 14.0, pt_c.y()))
+                    candidates.append((pt_c.x() - 14.0, pt_c.y()))
+                best_rect = QRectF(candidates[0][0] - pill_w / 2.0, candidates[0][1] - pill_h / 2.0, pill_w, pill_h)
+                best_score = float("inf")
+                for cx_c, cy_c in candidates:
+                    r_cand = QRectF(cx_c - pill_w / 2.0, cy_c - pill_h / 2.0, pill_w, pill_h)
+                    score = 0.0
+                    if avoid_rects:
+                        for ar in avoid_rects:
+                            inter = r_cand.intersected(ar)
+                            if not inter.isEmpty():
+                                score += 1000.0 + inter.width() * inter.height()
+                    if placed_labels:
+                        for lr in placed_labels:
+                            inter = r_cand.intersected(lr)
+                            if not inter.isEmpty():
+                                score += 200.0 + inter.width() * inter.height()
+                    if score < best_score:
+                        best_score = score
+                        best_rect = r_cand
+                        if score == 0.0:
+                            break
+                return best_rect
+
+            pill_rect = _pick_label_rect()
+            if placed_labels is not None:
+                placed_labels.append(pill_rect.adjusted(-2, -2, 2, 2))
+
+            pill_path = QPainterPath()
+            pill_path.addRoundedRect(pill_rect, 5.0, 5.0)
+            pill = QGraphicsPathItem(pill_path)
             pill.setBrush(QBrush(QColor(BG_CARD)))
             pill.setPen(QPen(QColor(BORDER), 1.0))
             pill.setZValue(4)
             self._scene.addItem(pill)
-            txt.setPos(pt.x() - tb.width() / 2.0, pt.y() - tb.height() / 2.0)
+            txt.setPos(pill_rect.x() + 5.0, pill_rect.y() + 2.0)
             txt.setZValue(5)
             self._scene.addItem(txt)
         return path
@@ -2183,6 +2881,7 @@ class ExportDialog(QDialog):
         ]
         for label, key in case_targets:
             self.cmb_case_target.addItem(label, key)
+        _setup_combo_box(self.cmb_case_target, min_width=280)
 
         self.row_2 = _ExportOptionRow(
             self.r2,
@@ -2921,6 +3620,7 @@ class MainWindow(QMainWindow):
 
         self.cmb_prec = QComboBox()
         self.cmb_prec.addItems(["2 desimal", "4 desimal"])
+        _setup_combo_box(self.cmb_prec, min_width=116)
         self.cmb_prec.currentIndexChanged.connect(self._on_precision_changed)
         prec_row.addWidget(self.cmb_prec)
         prec_row.addStretch()
@@ -3011,6 +3711,7 @@ class MainWindow(QMainWindow):
         self.cmb_disc_algo = QComboBox()
         self.cmb_disc_algo.addItem("Alpha Miner (Default)", "alpha")
         self.cmb_disc_algo.addItem("Inductive Miner", "inductive")
+        _setup_combo_box(self.cmb_disc_algo, min_width=215)
         self.cmb_disc_algo.currentIndexChanged.connect(self._on_disc_algo_changed)
         ctrl_row.addWidget(self.cmb_disc_algo)
 
@@ -3037,6 +3738,7 @@ class MainWindow(QMainWindow):
         self.cmb_disc_scope = QComboBox()
         self.cmb_disc_scope.addItem("Seluruh log", "all")
         self.cmb_disc_scope.addItem("Subset case", "subset")
+        _setup_combo_box(self.cmb_disc_scope, min_width=136)
         self.cmb_disc_scope.currentIndexChanged.connect(self._on_disc_scope_changed)
         ctrl_row.addWidget(self.cmb_disc_scope)
 
@@ -3219,8 +3921,9 @@ class MainWindow(QMainWindow):
         bp_layout.addWidget(self.txt_disc_diag, stretch=1)
 
         splitter.addWidget(bot_pane)
-        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(0, 5)
         splitter.setStretchFactor(1, 2)
+        splitter.setSizes([520, 230])
         layout.addWidget(splitter, stretch=1)
 
         return widget
@@ -3493,7 +4196,12 @@ class MainWindow(QMainWindow):
         self.lbl_map_zoom.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 600;")
         tb_l.addWidget(self.lbl_map_zoom)
 
-        btn_reset_zoom = QPushButton("Reset zoom")
+        btn_fit_map = QPushButton("Fit")
+        btn_fit_map.setFixedHeight(30)
+        btn_fit_map.clicked.connect(self._fit_map_zoom)
+        tb_l.addWidget(btn_fit_map)
+
+        btn_reset_zoom = QPushButton("100%")
         btn_reset_zoom.setFixedHeight(30)
         btn_reset_zoom.clicked.connect(lambda: self.slider_map_zoom.setValue(100))
         tb_l.addWidget(btn_reset_zoom)
@@ -3560,7 +4268,7 @@ class MainWindow(QMainWindow):
         self.cmb_map_speed = QComboBox()
         self.cmb_map_speed.addItems(["1x", "2x", "5x"])
         self.cmb_map_speed.setFixedHeight(28)
-        self.cmb_map_speed.setFixedWidth(64)
+        _setup_combo_box(self.cmb_map_speed, min_width=76)
         mf_l.addWidget(self.cmb_map_speed)
 
         self.lbl_map_anim_time = QLabel("Siap animasi")
@@ -3661,6 +4369,7 @@ class MainWindow(QMainWindow):
             "Rata-rata Durasi",
             "Median Durasi",
         ])
+        _setup_combo_box(self.cmb_map_metric, min_width=185)
         self.cmb_map_metric.currentIndexChanged.connect(self._on_map_metric_combo_changed)
         dp_l.addWidget(self.cmb_map_metric)
 
@@ -3788,6 +4497,13 @@ class MainWindow(QMainWindow):
         self.lbl_map_status.setText(f"Dipilih: {act_name}")
         self.btn_map_filter_selected.setVisible(bool(act_name))
 
+    def _fit_map_zoom(self) -> None:
+        pct = self.dfg_view.fit_to_view()
+        self.slider_map_zoom.blockSignals(True)
+        self.slider_map_zoom.setValue(pct)
+        self.slider_map_zoom.blockSignals(False)
+        self.lbl_map_zoom.setText(f"{pct}%")
+
     def _filter_selected_map_activity(self) -> None:
         if not self._selected_map_activity or not self.bundle:
             return
@@ -3839,7 +4555,7 @@ class MainWindow(QMainWindow):
             ("Ringkasan", "Statistik global log"),
             ("Aktivitas", "Kelas aktivitas"),
             ("Resource", "Beban kerja resource"),
-            ("Filter && Kueri", "Bab 11 && filter kustom"),
+            ("Filter && Kueri", "Kueri kasus && filter"),
         ]
         for idx, (title_txt, sub_txt) in enumerate(nav_defs):
             btn = QPushButton(f"{title_txt}\n{sub_txt}")
@@ -3880,7 +4596,7 @@ class MainWindow(QMainWindow):
         lbl_h.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {TEXT_PRIMARY};")
         hdr_row.addWidget(lbl_h)
         hdr_row.addStretch()
-        btn_go_filter = QPushButton("Filter && Kueri Bab 11")
+        btn_go_filter = QPushButton("Filter && Kueri")
         btn_go_filter.setStyleSheet(
             f"QPushButton {{ background-color: {NAVY}; color: #FFFFFF; border: none; border-radius: 8px; padding: 6px 14px; font-weight: 600; }}"
         )
@@ -4098,11 +4814,12 @@ class MainWindow(QMainWindow):
             "Performance (Durasi Hari)",
             "Top Varian (Variation)",
         ])
+        _setup_combo_box(self.cmb_custom_rule, min_width=240)
         self.cmb_custom_rule.currentIndexChanged.connect(self._on_custom_rule_changed)
         cf_l.addWidget(self.cmb_custom_rule)
 
         self.cmb_custom_act_a = QComboBox()
-        self.cmb_custom_act_a.setMinimumWidth(180)
+        _setup_combo_box(self.cmb_custom_act_a, min_width=190)
         cf_l.addWidget(self.cmb_custom_act_a)
 
         self.lbl_custom_arrow = QLabel("->")
@@ -4110,7 +4827,7 @@ class MainWindow(QMainWindow):
         cf_l.addWidget(self.lbl_custom_arrow)
 
         self.cmb_custom_act_b = QComboBox()
-        self.cmb_custom_act_b.setMinimumWidth(180)
+        _setup_combo_box(self.cmb_custom_act_b, min_width=190)
         cf_l.addWidget(self.cmb_custom_act_b)
 
         self.spn_custom_min = QSpinBox()
@@ -4425,7 +5142,7 @@ class MainWindow(QMainWindow):
                 tooltips_col0=cids,
                 parent=self,
             )
-            self.table_stats_sub.setModel(model)
+            _set_sortable_model(self.table_stats_sub, model)
             hh = self.table_stats_sub.horizontalHeader()
             hh.setSectionResizeMode(QHeaderView.Interactive)
             self.table_stats_sub.setColumnWidth(0, 200)
@@ -4467,7 +5184,7 @@ class MainWindow(QMainWindow):
                 tooltips_col0=sigs,
                 parent=self,
             )
-            self.table_stats_sub.setModel(model)
+            _set_sortable_model(self.table_stats_sub, model)
             hh = self.table_stats_sub.horizontalHeader()
             hh.setSectionResizeMode(QHeaderView.Interactive)
             self.table_stats_sub.setColumnWidth(0, 110)
@@ -4480,7 +5197,17 @@ class MainWindow(QMainWindow):
     def _on_stats_sub_double_clicked(self, idx: QModelIndex) -> None:
         if not idx.isValid():
             return
+        model = self.table_stats_sub.model()
         r = idx.row()
+        if isinstance(model, VirtualColumnTableModel):
+            key_val = model.get_cell_value(r, 0)
+            if key_val is None:
+                return
+            if self.stats_sub_mode == "cases":
+                self._select_case_in_explorer(str(key_val))
+            else:
+                self._open_variant_in_cases(str(key_val))
+            return
         if self.stats_sub_mode == "cases":
             cids = getattr(self, "_stats_sub_raw_cids", [])
             if 0 <= r < len(cids):
@@ -4525,7 +5252,7 @@ class MainWindow(QMainWindow):
             tooltips_col0=acts,
             parent=self,
         )
-        self.table_stats_acts.setModel(model)
+        _set_sortable_model(self.table_stats_acts, model)
         hh = self.table_stats_acts.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.Interactive)
         self.table_stats_acts.setColumnWidth(0, 240)
@@ -4574,7 +5301,7 @@ class MainWindow(QMainWindow):
             tooltips_col0=res_ids,
             parent=self,
         )
-        self.table_stats_res.setModel(model)
+        _set_sortable_model(self.table_stats_res, model)
         hh = self.table_stats_res.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.Interactive)
         self.table_stats_res.setColumnWidth(0, 160)
@@ -4599,6 +5326,7 @@ class MainWindow(QMainWindow):
             cmb.addItems(acts)
             if curr in acts:
                 cmb.setCurrentText(curr)
+            _setup_combo_box(cmb, min_width=190)
             cmb.blockSignals(False)
         if "O_Cancelled" in acts and not self.cmb_custom_act_a.currentText():
             self.cmb_custom_act_a.setCurrentText("O_Cancelled")
@@ -5146,6 +5874,7 @@ class MainWindow(QMainWindow):
             "Resource sama (11.18)",
             "O_Cancelled -> O_Accepted (11.22)",
         ])
+        _setup_combo_box(self.cmb_exp_group, min_width=240)
         self.cmb_exp_group.currentIndexChanged.connect(self._on_explorer_group_changed)
         cl.addWidget(self.cmb_exp_group)
 
@@ -5300,6 +6029,7 @@ class MainWindow(QMainWindow):
 
         names = ["Semua log"]
         counts_txt = [f"{fmt_int(total_cases)} case"]
+        sort_cnts: List[int] = [total_cases]
         raw_keys: List[Optional[str]] = [None]
         tooltips = [f"Tampilkan seluruh {fmt_int(total_cases)} case"]
 
@@ -5308,12 +6038,20 @@ class MainWindow(QMainWindow):
                 vn = str(r.variant_name)
                 names.append(vn)
                 counts_txt.append(f"{fmt_int(int(r.case_count))} ({fmt_num(float(r.percentage), 1)}%)")
+                sort_cnts.append(int(r.case_count))
                 raw_keys.append(vn)
                 tooltips.append(f"{vn}: {r.trace_signature}")
 
         self._variant_row_keys = raw_keys
-        model = VirtualColumnTableModel(["Varian", "Case"], [names, counts_txt], tooltips_col0=tooltips, parent=self)
-        self.table_variants.setModel(model)
+        model = VirtualColumnTableModel(
+            ["Varian", "Case"],
+            [names, counts_txt],
+            sort_columns=[None, sort_cnts],
+            tooltips_col0=tooltips,
+            pin_row0=True,
+            parent=self,
+        )
+        _set_sortable_model(self.table_variants, model)
         hh = self.table_variants.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Interactive)
         hh.setSectionResizeMode(1, QHeaderView.Stretch)
@@ -5321,10 +6059,16 @@ class MainWindow(QMainWindow):
         self.table_variants.selectRow(0)
 
     def _on_variant_clicked(self, idx: QModelIndex) -> None:
-        if not idx.isValid() or not hasattr(self, "_variant_row_keys"):
+        if not idx.isValid():
             return
+        model = self.table_variants.model()
         r = idx.row()
-        if 0 <= r < len(self._variant_row_keys):
+        if isinstance(model, VirtualColumnTableModel):
+            val = model.get_cell_value(r, 0)
+            self.selected_variant_filter = None if (val is None or str(val) == "Semua log") else str(val)
+            self._on_explorer_group_changed()
+            return
+        if hasattr(self, "_variant_row_keys") and 0 <= r < len(self._variant_row_keys):
             self.selected_variant_filter = self._variant_row_keys[r]
             self._on_explorer_group_changed()
 
@@ -5414,19 +6158,15 @@ class MainWindow(QMainWindow):
         else:
             ecnts = ["—"] * len(cids)
 
+        tags_col = [tags_map.get(str(cid), "—") for cid in cids]
         self._exp_raw_cids = cids
         model = VirtualColumnTableModel(
             headers,
-            [cids, ecnts, cids],
-            formatters=[
-                None,
-                None,
-                lambda cid: tags_map.get(str(cid), "—"),
-            ],
+            [cids, ecnts, tags_col],
             tooltips_col0=cids,
             parent=self,
         )
-        self.table_exp_cases.setModel(model)
+        _set_sortable_model(self.table_exp_cases, model)
         hh = self.table_exp_cases.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Interactive)
         hh.setSectionResizeMode(1, QHeaderView.Interactive)
@@ -5446,10 +6186,16 @@ class MainWindow(QMainWindow):
             self.table_exp_events.setModel(Simple3ColTableModel(["Waktu", "Aktivitas", "Resource"], [], self))
 
     def _on_exp_case_clicked(self, idx: QModelIndex) -> None:
-        if not idx.isValid() or not hasattr(self, "_exp_raw_cids"):
+        if not idx.isValid():
             return
         row = idx.row()
-        if 0 <= row < len(self._exp_raw_cids):
+        model = self.table_exp_cases.model()
+        if isinstance(model, VirtualColumnTableModel):
+            cid = model.get_cell_value(row, 0)
+            if cid is not None:
+                self._display_explorer_case_events(str(cid))
+            return
+        if hasattr(self, "_exp_raw_cids") and 0 <= row < len(self._exp_raw_cids):
             self._display_explorer_case_events(self._exp_raw_cids[row])
 
     def _display_explorer_case_events(self, case_id: str) -> None:
@@ -5748,17 +6494,6 @@ class MainWindow(QMainWindow):
 
         act_browse = menu.addAction("Impor Berkas XES (.xes / .xes.gz)...")
         act_browse.triggered.connect(self.on_browse_xes)
-
-        act_sepsis = menu.addAction("Muat Dataset Sepsis Cases (.xes.gz)")
-        act_sepsis.triggered.connect(self.on_load_sepsis)
-
-        act_bpic = menu.addAction("Muat Dataset BPIC17 (.xes.gz)")
-        act_bpic.triggered.connect(self.on_load_bpic17)
-
-        act_syn = menu.addAction("Muat Log Sintetis Edge Cases (10 Case)")
-        act_syn.triggered.connect(self.on_load_synthetic_log)
-
-        menu.addSeparator()
 
         act_rerun = menu.addAction("Jalankan Ulang Semua Analisis")
         act_rerun.triggered.connect(self.on_rerun_all)

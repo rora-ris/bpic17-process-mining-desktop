@@ -228,10 +228,20 @@ def test_gui_mainwindow_integration_and_export(tmp_path):
         assert "%" in win.lbl_map_anim_time.text()
 
         # Tab 2: Statistics -> Ringkasan, Aktivitas, Resource, Filter & Kueri
+        assert "Bab 11" not in win.stats_nav_buttons[3].text()
         win._set_active_tab(2)
         win._select_stats_view(0)
         assert win.lbl_gs_vals["cases"].text() == "10"
         assert win.table_stats_sub.model().rowCount() == 10
+        assert win.table_stats_sub.isSortingEnabled()
+        win.table_stats_sub.sortByColumn(1, Qt.DescendingOrder)
+        assert int(win.table_stats_sub.model().get_cell_value(0, 1)) >= int(
+            win.table_stats_sub.model().get_cell_value(9, 1)
+        )
+        win.table_stats_sub.sortByColumn(1, Qt.AscendingOrder)
+        assert int(win.table_stats_sub.model().get_cell_value(0, 1)) <= int(
+            win.table_stats_sub.model().get_cell_value(9, 1)
+        )
         win._select_stats_sub_mode("variants")
         assert win.table_stats_sub.model().rowCount() == variants.total_variants
         win._select_stats_chart(3)
@@ -239,9 +249,20 @@ def test_gui_mainwindow_integration_and_export(tmp_path):
 
         win._select_stats_view(1)  # Aktivitas
         assert win.table_stats_acts.model().rowCount() == 7
+        assert win.table_stats_acts.isSortingEnabled()
+        win.table_stats_acts.sortByColumn(1, Qt.AscendingOrder)
+        assert int(win.table_stats_acts.model().get_cell_value(0, 1)) <= int(
+            win.table_stats_acts.model().get_cell_value(6, 1)
+        )
 
         win._select_stats_view(2)  # Resource
         assert win.table_stats_res.model().rowCount() == res_stats.total_valid_resources
+        assert win.table_stats_res.isSortingEnabled()
+        if win.table_stats_res.model().rowCount() > 1:
+            win.table_stats_res.sortByColumn(1, Qt.AscendingOrder)
+            assert int(win.table_stats_res.model().get_cell_value(0, 1)) <= int(
+                win.table_stats_res.model().get_cell_value(win.table_stats_res.model().rowCount() - 1, 1)
+            )
 
         # Statistics -> Filter & Kueri (Bab 11 presets + excluded toggles + generic & Disco filters)
         win._select_stats_view(3)
@@ -280,6 +301,11 @@ def test_gui_mainwindow_integration_and_export(tmp_path):
         # Tab 3: Cases (3-pane Variants + Cases + Graph/Table Inspector)
         win._set_active_tab(3)
         assert win.table_variants.model().rowCount() == variants.total_variants + 1
+        assert win.table_exp_cases.isSortingEnabled()
+        win.table_exp_cases.sortByColumn(1, Qt.DescendingOrder)
+        assert int(win.table_exp_cases.model().get_cell_value(0, 1)) >= int(
+            win.table_exp_cases.model().get_cell_value(9, 1)
+        )
         win.cmb_exp_group.setCurrentIndex(6)  # 11.22
         assert win.table_exp_cases.model().rowCount() == 1
         win._set_case_detail_mode("table")
@@ -292,6 +318,7 @@ def test_gui_mainwindow_integration_and_export(tmp_path):
         assert win.table_exp_cases.model().rowCount() == 1
         win._on_explorer_reset()
         assert win.table_exp_cases.model().rowCount() == 10
+        assert win.cmb_disc_algo.minimumWidth() >= 215
 
         # Checklist feature removed; verify preset filter workbench navigation directly
         assert not hasattr(win, "btn_checklist_chip")
