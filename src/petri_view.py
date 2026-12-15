@@ -615,7 +615,7 @@ class PetriNetGraphicsView(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
         self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
-        self.setMinimumHeight(380)
+        self.setMinimumHeight(240)
         self.setStyleSheet(
             f"QGraphicsView {{ background-color: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 10px; }}"
         )

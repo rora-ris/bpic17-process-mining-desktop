@@ -67,6 +67,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLayout,
     QLineEdit,
     QListView,
     QMainWindow,
@@ -476,6 +477,92 @@ def format_timestamp_compact(ts_str: str) -> str:
 # ======================================================================
 # REUSABLE BASE WIDGETS
 # ======================================================================
+class FlowLayout(QLayout):
+    """Responsive wrapping flow layout so chips, filter controls, and toolbars adapt to any screen width."""
+
+    def __init__(self, parent: Optional[QWidget] = None, margin: int = 0, h_spacing: int = 8, v_spacing: int = 8):
+        super().__init__(parent)
+        self.setContentsMargins(margin, margin, margin, margin)
+        self._h_space = h_spacing
+        self._v_space = v_spacing
+        self._items: List[Any] = []
+
+    def addItem(self, item) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int):
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int):
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientations:
+        return Qt.Orientations(Qt.Orientation(0))
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, max(width, 1), 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x = eff.x()
+        y = eff.y()
+        line_h = 0
+        line_items: List[Tuple[Any, int, QSize]] = []
+
+        def _flush_line(row_y: int, row_h: int) -> None:
+            if test_only:
+                return
+            for lit, lx, lsz in line_items:
+                cy = row_y + max(0, (row_h - lsz.height()) // 2)
+                lit.setGeometry(QRect(QPoint(lx, cy), lsz))
+
+        for item in self._items:
+            wid = item.widget()
+            if wid is not None and wid.isHidden():
+                continue
+            isz = item.sizeHint()
+            next_x = x + isz.width() + self._h_space
+            if next_x - self._h_space > eff.right() and line_h > 0:
+                _flush_line(y, line_h)
+                line_items.clear()
+                x = eff.x()
+                y = y + line_h + self._v_space
+                next_x = x + isz.width() + self._h_space
+                line_h = 0
+            line_items.append((item, x, isz))
+            x = next_x
+            line_h = max(line_h, isz.height())
+
+        _flush_line(y, line_h)
+        return y + line_h - rect.y() + m.bottom()
+
+
 class KartuAngka(QFrame):
     """Reusable metric card: giant number + optional percentage, and single-line label below."""
 
@@ -1117,7 +1204,8 @@ class HistogramDurasiWidget(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setFixedHeight(110)
+        self.setFixedHeight(124)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._durations: np.ndarray = np.array([], dtype=float)
         self._threshold: float = 45.0
 
@@ -1131,7 +1219,7 @@ class HistogramDurasiWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
-        pad_l, pad_r, pad_t, pad_b = 8, 8, 18, 22
+        pad_l, pad_r, pad_t, pad_b = 8, 8, 20, 26
         plot_w = max(w - pad_l - pad_r, 10)
         plot_h = max(h - pad_t - pad_b, 10)
 
@@ -1179,9 +1267,9 @@ class HistogramDurasiWidget(QWidget):
         painter.drawText(label_x, pad_t + 8, "45 hari")
 
         painter.setPen(QColor(TEXT_MUTED))
-        painter.drawText(pad_l, h - 4, "0")
+        painter.drawText(QRect(pad_l, pad_t + plot_h + 2, 48, 18), Qt.AlignLeft | Qt.AlignVCenter, "0")
         max_lbl = f"{int(round(max_val))} hari"
-        painter.drawText(w - pad_r - 54, h - 4, max_lbl)
+        painter.drawText(QRect(w - pad_r - 90, pad_t + plot_h + 2, 90, 18), Qt.AlignRight | Qt.AlignVCenter, max_lbl)
 
 
 class Corong1115Widget(QWidget):
@@ -3149,8 +3237,14 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Process Mining Desktop Analyzer")
-        self.resize(1280, 820)
-        self.setMinimumSize(1100, 700)
+        screen = QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else QRect(0, 0, 1280, 820)
+        min_w = min(880, max(760, avail.width() - 40))
+        min_h = min(560, max(480, avail.height() - 40))
+        init_w = min(1320, max(min_w, int(avail.width() * 0.94)))
+        init_h = min(840, max(min_h, int(avail.height() * 0.92)))
+        self.resize(init_w, init_h)
+        self.setMinimumSize(min_w, min_h)
         self.setStyleSheet(APP_STYLESHEET)
 
         self.bundle: Optional[FullAnalysisBundle] = None
@@ -3162,7 +3256,7 @@ class MainWindow(QMainWindow):
         self.discovery_worker: Optional[DiscoveryWorker] = None
         self.f02_unit: str = "hari"  # "hari", "jam", "detik"
         self.f02_precision: int = 2
-        self.selected_query_code: str = "11.7 A"
+        self.selected_query_code: str = "custom"
         self.stats_chart_mode: int = 0
         self.stats_sub_mode: str = "cases"
         self.map_metric_mode: str = "freq_event"
@@ -3398,10 +3492,16 @@ class MainWindow(QMainWindow):
     # TAB 1: DATA (F01 & F02 — Bagian Dhimas)
     # ------------------------------------------------------------------
     def _create_tab_data(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet(f"QScrollArea {{ background-color: {BG_CANVAS}; border: none; }}")
+
         widget = QWidget()
+        widget.setStyleSheet(f"background-color: {BG_CANVAS};")
         layout = QVBoxLayout(widget)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(16)
+        layout.setContentsMargins(20, 16, 20, 18)
+        layout.setSpacing(14)
 
         # Top: Status row (Badge + Progress Bar + Dimuat X dtk)
         status_card = QFrame()
@@ -3463,9 +3563,8 @@ class MainWindow(QMainWindow):
         cards_row.addWidget(self.card_dur)
         layout.addLayout(cards_row)
 
-        # Attribute validation row: Deretan ChipStatus
-        chips_row = QHBoxLayout()
-        chips_row.setSpacing(10)
+        # Attribute validation row: Deretan ChipStatus responsif
+        chips_row = FlowLayout(h_spacing=10, v_spacing=8)
         self.chip_case_id = ChipStatus("Case ID", is_required=True)
         self.chip_concept_name = ChipStatus("concept:name", is_required=True)
         self.chip_timestamp = ChipStatus("timestamp", is_required=True)
@@ -3479,7 +3578,6 @@ class MainWindow(QMainWindow):
         chips_row.addWidget(self.chip_lifecycle)
         chips_row.addWidget(self.chip_resource)
         chips_row.addWidget(self.chip_org_group)
-        chips_row.addStretch()
         layout.addLayout(chips_row)
 
         self.lbl_detected_attrs = QLabel("")
@@ -3594,6 +3692,7 @@ class MainWindow(QMainWindow):
         self.lbl_dur_max = QLabel("—")
         self.lbl_std_dev = QLabel("—")
         self.lbl_time_range = QLabel("—")
+        self.lbl_time_range.setWordWrap(True)
 
         dur_rows = [
             ("Minimum", self.lbl_dur_min),
@@ -3604,7 +3703,9 @@ class MainWindow(QMainWindow):
         ]
         for row_idx, (k_txt, val_lbl) in enumerate(dur_rows):
             k_lbl = QLabel(k_txt)
+            k_lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
             k_lbl.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 13px;")
+            val_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             val_lbl.setStyleSheet(f"background: transparent; border: none; color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 600;")
             dur_grid.addWidget(k_lbl, row_idx, 0)
             dur_grid.addWidget(val_lbl, row_idx, 1)
@@ -3635,6 +3736,8 @@ class MainWindow(QMainWindow):
         cr_layout.addWidget(self.hist_durasi)
 
         self.lbl_fast_slow_summary = QLabel("Fast (< 45 hari): —, Slow (>= 45 hari): —")
+        self.lbl_fast_slow_summary.setWordWrap(True)
+        self.lbl_fast_slow_summary.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.lbl_fast_slow_summary.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 12px;")
         cr_layout.addWidget(self.lbl_fast_slow_summary)
 
@@ -3665,7 +3768,8 @@ class MainWindow(QMainWindow):
         bottom_row.addWidget(card_right, stretch=4)
         layout.addLayout(bottom_row, stretch=1)
 
-        return widget
+        scroll.setWidget(widget)
+        return scroll
 
     def _set_f02_unit(self, unit: str) -> None:
         self.f02_unit = unit
@@ -3701,8 +3805,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(12)
 
         # 1. Control row: Algorithm, Noise threshold, Scope, Action buttons
-        ctrl_row = QHBoxLayout()
-        ctrl_row.setSpacing(10)
+        ctrl_row = FlowLayout(h_spacing=10, v_spacing=8)
 
         lbl_algo = QLabel("Algoritma:")
         lbl_algo.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 13px; font-weight: 600;")
@@ -3752,8 +3855,6 @@ class MainWindow(QMainWindow):
             f"background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid #CBD5E1; border-radius: 8px; padding: 4px 8px; font-size: 13px;"
         )
         ctrl_row.addWidget(self.spn_disc_subset)
-
-        ctrl_row.addStretch()
 
         self.btn_disc_run = QPushButton("Jalankan Discovery")
         self.btn_disc_run.setCursor(QCursor(Qt.PointingHandCursor))
@@ -3827,6 +3928,7 @@ class MainWindow(QMainWindow):
         tp_layout.setSpacing(8)
 
         tb_row = QHBoxLayout()
+        tb_row.setContentsMargins(0, 0, 0, 0)
         tb_row.setSpacing(8)
 
         self.btn_pn_zoom_out = QPushButton("Zoom -")
@@ -3842,13 +3944,11 @@ class MainWindow(QMainWindow):
         self.lbl_disc_zoom.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 12px; font-weight: 600; min-width: 44px;")
         tb_row.addWidget(self.lbl_disc_zoom)
 
-        self.lbl_disc_markings = QLabel("IM: — , FM: —")
-        self.lbl_disc_markings.setStyleSheet(f"background: transparent; border: none; color: {TEXT_PRIMARY}; font-size: 12px;")
-        tb_row.addWidget(self.lbl_disc_markings, stretch=1)
+        tb_row.addStretch(1)
 
-        leg_lbl = QLabel("Legenda: Hijau = Initial, Biru tua = Final, Kotak = Aktivitas, Gelap = Tau")
-        leg_lbl.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 12px;")
-        tb_row.addWidget(leg_lbl)
+        self.lbl_disc_markings = QLabel("IM: — , FM: —")
+        self.lbl_disc_markings.setStyleSheet(f"background: transparent; border: none; color: {TEXT_PRIMARY}; font-size: 12px; margin-right: 4px;")
+        tb_row.addWidget(self.lbl_disc_markings)
 
         self.btn_disc_export_png = QPushButton("Ekspor PNG")
         self.btn_disc_export_png.setFixedHeight(28)
@@ -3863,6 +3963,11 @@ class MainWindow(QMainWindow):
         tb_row.addWidget(self.btn_disc_export_svg)
         tp_layout.addLayout(tb_row)
 
+        leg_lbl = QLabel("Legenda: Hijau = Initial, Biru tua = Final, Kotak = Aktivitas, Gelap = Tau")
+        leg_lbl.setWordWrap(True)
+        leg_lbl.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 12px;")
+        tp_layout.addWidget(leg_lbl)
+
         self.petri_view = PetriNetGraphicsView()
         self.petri_view.zoom_changed.connect(lambda pct: self.lbl_disc_zoom.setText(f"{pct}%"))
         self.btn_pn_zoom_in.clicked.connect(self.petri_view.zoom_in)
@@ -3874,7 +3979,13 @@ class MainWindow(QMainWindow):
         splitter.addWidget(top_pane)
 
         # --- Bottom Pane: Soundness + 4 Quality Metrics + Diagnostics/Interpretation ---
+        bot_scroll = QScrollArea()
+        bot_scroll.setWidgetResizable(True)
+        bot_scroll.setFrameShape(QFrame.NoFrame)
+        bot_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
         bot_pane = QWidget()
+        bot_pane.setStyleSheet("background: transparent;")
         bp_layout = QVBoxLayout(bot_pane)
         bp_layout.setContentsMargins(0, 8, 0, 0)
         bp_layout.setSpacing(10)
@@ -3912,7 +4023,7 @@ class MainWindow(QMainWindow):
         bp_layout.addLayout(diag_hdr)
 
         self.txt_disc_diag = QTextBrowser()
-        self.txt_disc_diag.setMinimumHeight(110)
+        self.txt_disc_diag.setMinimumHeight(90)
         self.txt_disc_diag.setStyleSheet(
             f"QTextBrowser {{ background-color: {BG_CARD}; color: {TEXT_PRIMARY}; "
             f"border: 1px solid {BORDER}; border-radius: 10px; padding: 10px; font-size: 13px; }}"
@@ -3920,10 +4031,12 @@ class MainWindow(QMainWindow):
         self.txt_disc_diag.setPlainText("Belum ada evaluasi model. Jalankan Discovery lalu Evaluasi Model untuk menampilkan soundness serta metrik fitness, precision, generalization, dan simplicity.")
         bp_layout.addWidget(self.txt_disc_diag, stretch=1)
 
-        splitter.addWidget(bot_pane)
+        bot_scroll.setWidget(bot_pane)
+        splitter.addWidget(bot_scroll)
+        splitter.setChildrenCollapsible(False)
         splitter.setStretchFactor(0, 5)
         splitter.setStretchFactor(1, 2)
-        splitter.setSizes([520, 230])
+        splitter.setSizes([420, 220])
         layout.addWidget(splitter, stretch=1)
 
         return widget
@@ -4209,7 +4322,9 @@ class MainWindow(QMainWindow):
         tb_l.addStretch()
 
         self.map_search = QLineEdit()
-        self.map_search.setFixedWidth(250)
+        self.map_search.setMinimumWidth(140)
+        self.map_search.setMaximumWidth(250)
+        self.map_search.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.map_search.setPlaceholderText("Cari aktivitas di peta...")
         self.map_search.textChanged.connect(lambda _: self._render_tab_map())
         tb_l.addWidget(self.map_search)
@@ -4261,7 +4376,8 @@ class MainWindow(QMainWindow):
         self.slider_map_anim = QSlider(Qt.Horizontal)
         self.slider_map_anim.setRange(0, 1000)
         self.slider_map_anim.setValue(0)
-        self.slider_map_anim.setFixedWidth(180)
+        self.slider_map_anim.setMinimumWidth(100)
+        self.slider_map_anim.setMaximumWidth(180)
         self.slider_map_anim.valueChanged.connect(self._on_map_anim_scrub)
         mf_l.addWidget(self.slider_map_anim)
 
@@ -4288,11 +4404,17 @@ class MainWindow(QMainWindow):
 
         body.addLayout(canvas_wrap, stretch=1)
 
+        detail_scroll = QScrollArea()
+        detail_scroll.setFixedWidth(258)
+        detail_scroll.setWidgetResizable(True)
+        detail_scroll.setFrameShape(QFrame.NoFrame)
+        detail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        detail_scroll.setStyleSheet(f"QScrollArea {{ background-color: {BG_CARD}; border-left: 1px solid {BORDER}; }}")
+
         detail_panel = QFrame()
         detail_panel.setObjectName("MapDetailPanel")
-        detail_panel.setFixedWidth(256)
         detail_panel.setStyleSheet(
-            f"QFrame#MapDetailPanel {{ background-color: {BG_CARD}; border-left: 1px solid {BORDER}; }}"
+            f"QFrame#MapDetailPanel {{ background-color: {BG_CARD}; border: none; }}"
         )
         dp_l = QVBoxLayout(detail_panel)
         dp_l.setContentsMargins(16, 16, 16, 16)
@@ -4384,7 +4506,8 @@ class MainWindow(QMainWindow):
         dp_l.addWidget(self.lbl_map_counts)
 
         dp_l.addStretch()
-        body.addWidget(detail_panel)
+        detail_scroll.setWidget(detail_panel)
+        body.addWidget(detail_scroll)
 
         root.addLayout(body, stretch=1)
         self._selected_map_activity: str = ""
@@ -4538,7 +4661,7 @@ class MainWindow(QMainWindow):
 
         sidebar = QFrame()
         sidebar.setObjectName("StatsSidebar")
-        sidebar.setFixedWidth(235)
+        sidebar.setFixedWidth(205)
         sidebar.setStyleSheet(
             f"QFrame#StatsSidebar {{ background-color: {BG_CARD}; border-right: 1px solid {BORDER}; }}"
         )
@@ -4626,7 +4749,7 @@ class MainWindow(QMainWindow):
         ]
         for idx, c_lbl in enumerate(chart_labels):
             b = QPushButton(c_lbl)
-            b.setFixedWidth(185)
+            b.setFixedWidth(165)
             b.setFixedHeight(32)
             b.setCursor(QCursor(Qt.PointingHandCursor))
             b.clicked.connect(lambda _, ci=idx: self._select_stats_chart(ci))
@@ -4639,12 +4762,12 @@ class MainWindow(QMainWindow):
         top_l.addWidget(self.stats_chart, stretch=1)
 
         g_col = QFrame()
-        g_col.setFixedWidth(288)
-        g_col.setStyleSheet(f"background: transparent; border-left: 1px solid {BORDER}; padding-left: 12px;")
+        g_col.setFixedWidth(255)
+        g_col.setStyleSheet(f"background: transparent; border-left: 1px solid {BORDER}; padding-left: 10px;")
         gl = QGridLayout(g_col)
-        gl.setContentsMargins(14, 0, 4, 0)
-        gl.setVerticalSpacing(8)
-        gl.setHorizontalSpacing(10)
+        gl.setContentsMargins(12, 0, 4, 0)
+        gl.setVerticalSpacing(6)
+        gl.setHorizontalSpacing(8)
 
         self.lbl_gs_vals: Dict[str, QLabel] = {}
         gs_rows = [
@@ -4661,7 +4784,7 @@ class MainWindow(QMainWindow):
             lk = QLabel(title_k)
             lk.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
             lv = QLabel("—")
-            lv.setMinimumWidth(135)
+            lv.setMinimumWidth(115)
             lv.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             lv.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 700;")
             gl.addWidget(lk, r_idx, 0)
@@ -4669,7 +4792,17 @@ class MainWindow(QMainWindow):
             self.lbl_gs_vals[key] = lv
         top_l.addWidget(g_col)
 
-        layout.addWidget(top_box)
+        ov_splitter = QSplitter(Qt.Vertical)
+        ov_splitter.setChildrenCollapsible(False)
+        ov_splitter.setHandleWidth(6)
+        top_box.setMinimumHeight(180)
+        ov_splitter.addWidget(top_box)
+
+        sub_pane = QWidget()
+        sub_pane.setMinimumHeight(170)
+        sp_l = QVBoxLayout(sub_pane)
+        sp_l.setContentsMargins(0, 4, 0, 0)
+        sp_l.setSpacing(8)
 
         sub_bar = QHBoxLayout()
         sub_bar.setSpacing(8)
@@ -4686,7 +4819,8 @@ class MainWindow(QMainWindow):
         sub_bar.addStretch()
 
         self.stats_sub_search = QLineEdit()
-        self.stats_sub_search.setFixedWidth(230)
+        self.stats_sub_search.setMinimumWidth(140)
+        self.stats_sub_search.setMaximumWidth(230)
         self.stats_sub_search.setPlaceholderText("Cari Case ID / Varian...")
         self._stats_sub_timer = QTimer(self)
         self._stats_sub_timer.setSingleShot(True)
@@ -4695,7 +4829,7 @@ class MainWindow(QMainWindow):
         self.stats_sub_search.textChanged.connect(lambda _: self._stats_sub_timer.start())
         sub_bar.addWidget(self.stats_sub_search)
 
-        layout.addLayout(sub_bar)
+        sp_l.addLayout(sub_bar)
 
         self.table_stats_sub = QTableView()
         self.table_stats_sub.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -4705,7 +4839,13 @@ class MainWindow(QMainWindow):
         self.table_stats_sub.setItemDelegateForColumn(1, InlineBarDelegate(self.table_stats_sub))
         self.table_stats_sub.setItemDelegateForColumn(5, InlineBarDelegate(self.table_stats_sub))
         self.table_stats_sub.doubleClicked.connect(self._on_stats_sub_double_clicked)
-        layout.addWidget(self.table_stats_sub, stretch=1)
+        sp_l.addWidget(self.table_stats_sub, stretch=1)
+
+        ov_splitter.addWidget(sub_pane)
+        ov_splitter.setStretchFactor(0, 3)
+        ov_splitter.setStretchFactor(1, 3)
+        ov_splitter.setSizes([310, 260])
+        layout.addWidget(ov_splitter, stretch=1)
 
         self._update_stats_chart_buttons()
         self._update_stats_sub_buttons()
@@ -4771,38 +4911,16 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(12)
 
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(6)
-        self.btn_query_presets: Dict[str, QPushButton] = {}
-        presets = [
-            ("11.7 A", "11.7 A Total"),
-            ("11.7 B", "11.7 B Durasi"),
-            ("11.7 C", "11.7 C Accepted"),
-            ("11.7 D", "11.7 D Refused"),
-            ("11.7 E", "11.7 E Cancelled"),
-            ("11.15", "11.15 Fraud 2x"),
-            ("11.18", "11.18 Resource sama"),
-            ("11.22", "11.22 Cancel->Accept"),
-            ("custom", "+ Filter Kustom"),
-        ]
-        for code, lbl_txt in presets:
-            b = QPushButton(lbl_txt)
-            b.setFixedHeight(32)
-            b.setCursor(QCursor(Qt.PointingHandCursor))
-            b.clicked.connect(lambda _, c=code: self._select_query_preset(c))
-            self.btn_query_presets[code] = b
-            preset_row.addWidget(b)
-        preset_row.addStretch()
-        layout.addLayout(preset_row)
+        hdr_lbl = QLabel("Filter Kustom Event Log")
+        hdr_lbl.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {TEXT_PRIMARY};")
+        layout.addWidget(hdr_lbl)
 
         self.custom_filter_bar = QFrame()
         self.custom_filter_bar.setObjectName("CustomFilterBar")
         self.custom_filter_bar.setStyleSheet(
             f"QFrame#CustomFilterBar {{ background-color: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 10px; }}"
         )
-        cf_l = QHBoxLayout(self.custom_filter_bar)
-        cf_l.setContentsMargins(12, 10, 12, 10)
-        cf_l.setSpacing(10)
+        cf_l = FlowLayout(self.custom_filter_bar, margin=12, h_spacing=10, v_spacing=8)
 
         self.cmb_custom_rule = QComboBox()
         self.cmb_custom_rule.addItems([
@@ -4864,6 +4982,7 @@ class MainWindow(QMainWindow):
 
         self.chk_custom_complete = QCheckBox("Hanya complete")
         self.chk_custom_complete.setChecked(True)
+        self.chk_custom_complete.setStyleSheet(f"QCheckBox {{ background: transparent; color: {TEXT_PRIMARY}; font-size: 13px; }}")
         cf_l.addWidget(self.chk_custom_complete)
 
         self.btn_run_custom_filter = QPushButton("Uji Filter")
@@ -4872,9 +4991,7 @@ class MainWindow(QMainWindow):
         )
         self.btn_run_custom_filter.clicked.connect(self._run_custom_filter)
         cf_l.addWidget(self.btn_run_custom_filter)
-        cf_l.addStretch()
 
-        self.custom_filter_bar.setVisible(False)
         layout.addWidget(self.custom_filter_bar)
 
         ans_card = QFrame()
@@ -4916,7 +5033,7 @@ class MainWindow(QMainWindow):
         num_row.addStretch()
         left_ans.addLayout(num_row)
 
-        self.lbl_q_rule = QLabel("Pilih salah satu kueri di atas untuk melihat rincian.")
+        self.lbl_q_rule = QLabel("Atur aturan filter proses di atas lalu klik Uji Filter.")
         self.lbl_q_rule.setWordWrap(True)
         self.lbl_q_rule.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {TEXT_PRIMARY};")
         left_ans.addWidget(self.lbl_q_rule)
@@ -4927,26 +5044,9 @@ class MainWindow(QMainWindow):
         self.lbl_q_subnote.setVisible(False)
         left_ans.addWidget(self.lbl_q_subnote)
 
-        ac_l.addLayout(left_ans, stretch=6)
-
-        self.corong_1115 = Corong1115Widget()
-        self.corong_1115.setVisible(False)
-        ac_l.addWidget(self.corong_1115, stretch=4)
+        ac_l.addLayout(left_ans, stretch=1)
 
         layout.addWidget(ans_card)
-
-        excl_row = QHBoxLayout()
-        self.lbl_q_excl_notice = QLabel("")
-        self.lbl_q_excl_notice.setWordWrap(True)
-        self.lbl_q_excl_notice.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
-        self.lbl_q_excl_notice.setVisible(False)
-        excl_row.addWidget(self.lbl_q_excl_notice, stretch=1)
-
-        self.chk_show_excluded = QCheckBox("Tampilkan case yang tidak lolos")
-        self.chk_show_excluded.setVisible(False)
-        self.chk_show_excluded.stateChanged.connect(lambda _: self._render_filter_query_view())
-        excl_row.addWidget(self.chk_show_excluded)
-        layout.addLayout(excl_row)
 
         self.table_query_cases = QTableView()
         self.table_query_cases.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -4961,8 +5061,7 @@ class MainWindow(QMainWindow):
         self.strip_query = StripAlur()
         layout.addWidget(self.strip_query)
 
-        act_row = QHBoxLayout()
-        act_row.setSpacing(10)
+        act_row = FlowLayout(h_spacing=10, v_spacing=8)
         btn_exp = QPushButton("Buka di Cases")
         btn_exp.clicked.connect(lambda: self._open_table_selection_in_explorer(self.table_query_cases, "_raw_ids_query"))
         act_row.addWidget(btn_exp)
@@ -4981,11 +5080,9 @@ class MainWindow(QMainWindow):
         btn_rerun = QPushButton("Jalankan ulang")
         btn_rerun.clicked.connect(self.on_rerun_all)
         act_row.addWidget(btn_rerun)
-        act_row.addStretch()
         layout.addLayout(act_row)
 
         self._on_custom_rule_changed()
-        self._update_query_preset_styles()
         return page
 
     # ------------------------------------------------------------------
@@ -4994,13 +5091,16 @@ class MainWindow(QMainWindow):
     def _open_filter_workbench(self, preset: Optional[str] = None, activity_a: Optional[str] = None) -> None:
         self._set_active_tab(2)
         self._select_stats_view(3)
-        if preset:
-            self._select_query_preset(preset)
-        if activity_a and preset == "custom":
+        self.selected_query_code = "custom"
+        if activity_a:
             idx = self.cmb_custom_act_a.findText(activity_a)
             if idx >= 0:
                 self.cmb_custom_act_a.setCurrentIndex(idx)
             self._run_custom_filter()
+        elif self._custom_filter_result is None and self.bundle is not None:
+            self._run_custom_filter()
+        else:
+            self._render_filter_query_view()
 
     def _select_stats_view(self, idx: int) -> None:
         self.stats_stack.setCurrentIndex(idx)
@@ -5081,7 +5181,8 @@ class MainWindow(QMainWindow):
         self._render_stats_activity_table()
         self._render_stats_resource_table()
         self._populate_custom_filter_activities()
-        self._render_filter_query_view()
+        self._custom_filter_result = None
+        self._run_custom_filter()
 
     def _render_stats_chart(self) -> None:
         b = self.bundle
@@ -5353,29 +5454,6 @@ class MainWindow(QMainWindow):
         self.spn_perf_max.setVisible(is_perf)
         self.chk_custom_complete.setVisible(idx in (0, 2, 3))
 
-    def _select_query_preset(self, code: str) -> None:
-        self.selected_query_code = code
-        self._update_query_preset_styles()
-        self.custom_filter_bar.setVisible(code == "custom")
-        if code == "custom" and self._custom_filter_result is None and self.bundle is not None:
-            self._run_custom_filter()
-        else:
-            self._render_filter_query_view()
-
-    def _update_query_preset_styles(self) -> None:
-        for c, b in self.btn_query_presets.items():
-            if c == self.selected_query_code:
-                b.setStyleSheet(
-                    f"QPushButton {{ background-color: {NAVY}; color: #FFFFFF; border: 1px solid {NAVY}; "
-                    f"border-radius: 8px; padding: 4px 12px; font-weight: 700; font-size: 12px; }}"
-                )
-            else:
-                b.setStyleSheet(
-                    f"QPushButton {{ background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER}; "
-                    f"border-radius: 8px; padding: 4px 12px; font-weight: 500; font-size: 12px; }} "
-                    f"QPushButton:hover {{ background-color: {SELECTION_BG}; }}"
-                )
-
     def _run_custom_filter(self) -> None:
         b = self.bundle
         if not b:
@@ -5435,205 +5513,36 @@ class MainWindow(QMainWindow):
         if not b:
             return
         p = self.f02_precision
-        ov = b.overview
-        total = ov.total_cases
-        code = self.selected_query_code
-
-        self.corong_1115.setVisible(code in ("11.15", "11.18"))
-        self.chk_show_excluded.setVisible(code in ("11.15", "11.18"))
-        self.lbl_q_excl_notice.setVisible(False)
+        code = "custom"
+        self.selected_query_code = "custom"
         self.lbl_q_subnote.setVisible(False)
         self.lbl_q_dur_badge.setVisible(False)
 
         raw_ids: List[str] = []
-        headers: List[str] = ["Case", "Durasi", "Status"]
-        use_virtual = True
+        headers: List[str] = ["Case", "Durasi", "Bukti Aturan"]
         columns: List[Sequence[Any]] = [[], [], []]
         formatters: List[Optional[Callable[[Any], str]]] = [None, lambda v: f"{fmt_num(float(v), p)} hari", None]
-        rows_simple: List[List[Any]] = []
-        tooltips_simple: Dict[Tuple[int, int], str] = {}
 
-        if code == "11.7 A":
-            self.lbl_q_answer.setText(f"{fmt_int(b.ex117.sub_a.case_count)} case")
-            self.lbl_q_pct.setText("100,00%")
-            self.lbl_q_badge.setText(f"{fmt_int(total)} dari {fmt_int(total)} case")
-            self.lbl_q_rule.setText("11.7 A: Hitung seluruh unique case/trace dari keseluruhan event log aktif.")
-            headers = ["Case", "Jml Event", "Durasi"]
-            df_src = ov.case_table.sort_values(by="duration_days", ascending=False)
-            raw_ids = df_src["case_id"].astype(str).tolist()
-            columns = [raw_ids, df_src["event_count"].to_numpy(), df_src["duration_days"].to_numpy()]
-            formatters = [None, lambda v: f"{fmt_int(int(v))} event", lambda v: f"{fmt_num(float(v), p)} hari"]
-
-        elif code == "11.7 B":
-            dur = b.ex117.sub_b.mean_duration_days
-            self.lbl_q_answer.setText(f"{fmt_num(dur, p)} hari")
-            self.lbl_q_pct.setText(f"({fmt_num(b.ex117.sub_b.mean_duration_hours, p)} jam)")
-            self.lbl_q_badge.setText(f"Median {fmt_num(ov.median_cycle_time_days, p)} hari")
-            self.lbl_q_dur_badge.setText(f"{fmt_int(total)} case aktif")
-            self.lbl_q_dur_badge.setVisible(True)
-            self.lbl_q_rule.setText("11.7 B: Rata-rata cycle time seluruh case (timestamp event terakhir dikurangi event pertama).")
-            headers = ["Case", "Durasi", "Event Terakhir"]
-            df_src = ov.case_table
-            raw_ids = df_src["case_id"].astype(str).tolist()
-            columns = [raw_ids, df_src["duration_days"].to_numpy(), df_src["last_activity"].astype(str).tolist()]
-
-        elif code in ("11.7 C", "11.7 D", "11.7 E"):
-            sub = b.ex117.sub_c if code == "11.7 C" else (b.ex117.sub_d if code == "11.7 D" else b.ex117.sub_e)
-            self.lbl_q_answer.setText(f"{fmt_int(sub.case_count)} case")
-            self.lbl_q_pct.setText(f"{fmt_num(sub.case_percentage, p)}%")
-            self.lbl_q_badge.setText(f"{fmt_int(sub.case_count)} dari {fmt_int(total)} case")
-            self.lbl_q_dur_badge.setText(f"Rata-rata {fmt_num(sub.mean_duration_days, p)} hari")
-            self.lbl_q_dur_badge.setVisible(True)
-
-            if code == "11.7 C":
-                self.lbl_q_rule.setText("11.7 C: Contains Filter — case memuat setidaknya satu event O_Accepted (dihitung 1x per case).")
-            elif code == "11.7 D":
-                self.lbl_q_rule.setText("11.7 D: Contains Filter — case memuat setidaknya satu event O_Refused (tidak saling eksklusif dengan C).")
-            else:
-                self.lbl_q_rule.setText("11.7 E: Endpoint Filter — event TERAKHIR pada trace adalah O_Cancelled.")
-
-            ov_ids = b.ex117.overlap_c_and_d_case_ids
-            cd_txt = f"Overlap C dan D: {fmt_int(b.ex117.overlap_c_and_d_count)} case"
-            if ov_ids:
-                cd_txt += f" ({', '.join(format_case_id_middle(x, 28) for x in ov_ids[:2])})"
-            self.lbl_q_subnote.setText(
-                f"{cd_txt}.   11.7 E: {fmt_int(b.ex117.sub_e.case_count)} dari "
-                f"{fmt_int(b.ex117.contains_cancelled_anywhere_count)} case memuat O_Cancelled."
-            )
-            self.lbl_q_subnote.setVisible(True)
-
-            headers = ["Case", "Durasi", "Berakhir di"]
-            df_src = sub.case_df
-            raw_ids = df_src["case_id"].astype(str).tolist()
-            last_col = ["O_Cancelled"] * len(raw_ids) if code == "11.7 E" else df_src["last_activity"].astype(str).tolist()
-            columns = [raw_ids, df_src["duration_days"].to_numpy(), last_col]
-
-        elif code in ("11.15", "11.18"):
-            r15 = b.ex1115
-            r18 = b.ex1118
-            self.corong_1115.set_values(total, r15.matching_case_count, r18.matching_case_count, dec=p)
-            use_virtual = False
-
-            if code == "11.15":
-                self.lbl_q_answer.setText(f"{fmt_int(r15.matching_case_count)} case")
-                self.lbl_q_pct.setText(f"{fmt_num(r15.matching_percentage, p)}%")
-                self.lbl_q_badge.setText(f"{fmt_int(r15.matching_case_count)} dari {fmt_int(total)} case")
-                self.lbl_q_rule.setText("11.15: W_Assess Potential Fraud selesai (status complete) minimal 2 kali dalam satu case.")
-                if self.chk_show_excluded.isChecked():
-                    self.lbl_q_excl_notice.setText(
-                        f"Menampilkan {fmt_int(r15.excluded_by_lifecycle_count)} case yang memiliki >= 2 event W_Assess "
-                        f"di seluruh lifecycle tetapi < 2 berstatus complete (tereliminasi aturan complete-only)."
-                    )
-                    self.lbl_q_excl_notice.setVisible(True)
-                    headers = ["Case (Tidak Lolos)", "Complete / Total", "Alasan Ditolak"]
-                    excl_df = r15.excluded_summary_df
-                    if not excl_df.empty:
-                        for idx_r, r in enumerate(excl_df.head(200).itertuples(index=False)):
-                            cid = str(r.case_id)
-                            raw_ids.append(cid)
-                            tooltips_simple[(idx_r, 0)] = cid
-                            rows_simple.append([
-                                format_case_id_middle(cid),
-                                f"{int(r.complete_occurrences)}x / {int(r.all_lifecycle_occurrences)}x",
-                                "Ditolak: < 2 complete",
-                            ])
-                else:
-                    headers = ["Case", "Jumlah complete", "Resource sama"]
-                    same_res_cids = set(r18.case_resource_summary_df["case_id"].astype(str)) if not r18.case_resource_summary_df.empty else set()
-                    for idx_r, r in enumerate(r15.case_summary_df.itertuples(index=False)):
-                        cid = str(r.case_id)
-                        raw_ids.append(cid)
-                        tooltips_simple[(idx_r, 0)] = cid
-                        res_str = str(getattr(r, "resources_involved", ""))
-                        if cid in same_res_cids:
-                            res_status = "Ya"
-                        elif not res_str or res_str.strip() in ("", ",", "-"):
-                            res_status = "Resource kosong"
-                        else:
-                            res_status = "Tidak"
-                        rows_simple.append([format_case_id_middle(cid), f"{r.complete_occurrences}x", res_status])
-            else:
-                self.lbl_q_answer.setText(f"{fmt_int(r18.matching_case_count)} case")
-                self.lbl_q_pct.setText(f"{fmt_num(r18.matching_percentage, p)}%")
-                self.lbl_q_badge.setText(f"{fmt_int(r18.matching_case_count)} dari {fmt_int(total)} case")
-                self.lbl_q_rule.setText("11.18: W_Assess Potential Fraud complete >= 2x oleh org:resource yang SAMA.")
-                if self.chk_show_excluded.isChecked():
-                    excl = r18.cases_from_1115_excluded_diff_resource
-                    self.lbl_q_excl_notice.setText(
-                        f"Menampilkan {fmt_int(len(excl))} case yang lolos 11.15 tetapi ditolak 11.18 karena resource berbeda atau kosong."
-                    )
-                    self.lbl_q_excl_notice.setVisible(True)
-                    headers = ["Case (Tidak Lolos)", "Resource Terlibat", "Alasan Ditolak"]
-                    df15 = r15.case_summary_df
-                    res_map = dict(zip(df15["case_id"].astype(str), df15["resources_involved"].astype(str))) if not df15.empty else {}
-                    for idx_r, cid in enumerate(excl[:200]):
-                        raw_ids.append(cid)
-                        tooltips_simple[(idx_r, 0)] = cid
-                        r_inv = res_map.get(cid, "—")
-                        reason = "Ditolak: Resource kosong" if r_inv.strip() in ("", "-", "nan") else "Ditolak: Resource berbeda"
-                        rows_simple.append([format_case_id_middle(cid), r_inv, reason])
-                else:
-                    headers = ["Case", "Resource", "Jumlah selesai"]
-                    for idx_r, r in enumerate(r18.case_resource_summary_df.itertuples(index=False)):
-                        cid = str(r.case_id)
-                        raw_ids.append(cid)
-                        tooltips_simple[(idx_r, 0)] = cid
-                        rows_simple.append([format_case_id_middle(cid), str(getattr(r, "resource_id", "—")), f"{r.same_resource_completions}x"])
-
-        elif code == "11.22":
-            r22 = b.ex1122
-            ans_txt = f"Ya, {fmt_int(r22.matching_case_count)} case" if r22.matching_case_count > 0 else "0 case"
-            self.lbl_q_answer.setText(ans_txt)
-            self.lbl_q_pct.setText(f"{fmt_num(r22.matching_percentage, p)}%")
-            self.lbl_q_badge.setText(f"{fmt_int(r22.matching_case_count)} dari {fmt_int(total)} case")
-            self.lbl_q_rule.setText("11.22: Eventually Follows — Case memuat O_Cancelled kemudian diikuti O_Accepted (posisi i < j, tidak harus bersebelahan).")
-            self.lbl_q_subnote.setText(
-                f"Analisis tambahan (Level OfferID): {fmt_int(r22.same_offer_id_matching_count)} case memiliki OfferID identik "
-                f"antara penawaran yang dibatalkan dan penawaran yang diterima (Penjelasan 7.3 PDF)."
-            )
-            self.lbl_q_subnote.setVisible(True)
-
-            headers = ["Case", "Posisi O_Cancelled (i)", "Posisi O_Accepted (j)"]
-            if not r22.case_summary_df.empty:
-                raw_ids = r22.case_summary_df["case_id"].astype(str).tolist()
-                columns = [
-                    raw_ids,
-                    r22.case_summary_df["cancelled_trace_pos"].to_numpy(),
-                    r22.case_summary_df["accepted_trace_pos"].to_numpy(),
-                ]
-            else:
-                raw_ids = []
-                columns = [[], [], []]
-            formatters = [None, lambda v: f"Posisi {int(v)} (i)", lambda v: f"Posisi {int(v)} (j)"]
-
+        flt = self._custom_filter_result
+        if flt is None:
+            self.lbl_q_answer.setText("—")
+            self.lbl_q_pct.setText("")
+            self.lbl_q_badge.setText("Tekan Uji Filter")
+            self.lbl_q_rule.setText("Atur aturan filter proses di atas lalu klik Uji Filter.")
         else:
-            flt = self._custom_filter_result
-            if flt is None:
-                self.lbl_q_answer.setText("—")
-                self.lbl_q_pct.setText("")
-                self.lbl_q_badge.setText("Tekan Uji Filter")
-                self.lbl_q_rule.setText("Konfigurasikan filter proses generik di atas.")
-            else:
-                self.lbl_q_answer.setText(f"{fmt_int(flt.matching_case_count)} case")
-                self.lbl_q_pct.setText(f"{fmt_num(flt.matching_percentage, p)}%")
-                self.lbl_q_badge.setText(f"{fmt_int(flt.matching_case_count)} dari {fmt_int(flt.total_cases_denominator)} case")
-                self.lbl_q_dur_badge.setText(f"Rata-rata {fmt_num(flt.mean_duration_days, p)} hari")
-                self.lbl_q_dur_badge.setVisible(True)
-                self.lbl_q_rule.setText(flt.rule_description)
-                headers = ["Case", "Durasi", "Bukti Aturan"]
-                df_src = flt.case_summary_df
-                if not df_src.empty:
-                    raw_ids = df_src["case_id"].astype(str).tolist()
-                    columns = [raw_ids, df_src["duration_days"].to_numpy(), df_src["detail_note"].astype(str).tolist()]
-                else:
-                    raw_ids = []
-                    columns = [[], [], []]
+            self.lbl_q_answer.setText(f"{fmt_int(flt.matching_case_count)} case")
+            self.lbl_q_pct.setText(f"{fmt_num(flt.matching_percentage, p)}%")
+            self.lbl_q_badge.setText(f"{fmt_int(flt.matching_case_count)} dari {fmt_int(flt.total_cases_denominator)} case")
+            self.lbl_q_dur_badge.setText(f"Rata-rata {fmt_num(flt.mean_duration_days, p)} hari")
+            self.lbl_q_dur_badge.setVisible(True)
+            self.lbl_q_rule.setText(flt.rule_description)
+            df_src = flt.case_summary_df
+            if not df_src.empty:
+                raw_ids = df_src["case_id"].astype(str).tolist()
+                columns = [raw_ids, df_src["duration_days"].to_numpy(), df_src["detail_note"].astype(str).tolist()]
 
         self._raw_ids_query = raw_ids
-        if use_virtual:
-            model = VirtualColumnTableModel(headers, columns, formatters=formatters, tooltips_col0=raw_ids, parent=self)
-        else:
-            model = Simple3ColTableModel(headers, rows_simple, self, tooltips=tooltips_simple)
+        model = VirtualColumnTableModel(headers, columns, formatters=formatters, tooltips_col0=raw_ids, parent=self)
         self.table_query_cases.setModel(model)
         hh = self.table_query_cases.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Interactive)
@@ -5813,8 +5722,8 @@ class MainWindow(QMainWindow):
         # ---- PANE 1: Variants List ----
         pane_var = QFrame()
         pane_var.setObjectName("CasesVarPane")
-        pane_var.setMinimumWidth(240)
-        pane_var.setMaximumWidth(285)
+        pane_var.setMinimumWidth(185)
+        pane_var.setMaximumWidth(260)
         pane_var.setStyleSheet(
             f"QFrame#CasesVarPane {{ background-color: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 10px; }}"
         )
@@ -5839,7 +5748,7 @@ class MainWindow(QMainWindow):
         # ---- PANE 2: Cases Filter + Virtual Case List ----
         pane_cases = QFrame()
         pane_cases.setObjectName("CasesListPane")
-        pane_cases.setMinimumWidth(365)
+        pane_cases.setMinimumWidth(250)
         pane_cases.setStyleSheet(
             f"QFrame#CasesListPane {{ background-color: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 10px; }}"
         )
@@ -5874,7 +5783,7 @@ class MainWindow(QMainWindow):
             "Resource sama (11.18)",
             "O_Cancelled -> O_Accepted (11.22)",
         ])
-        _setup_combo_box(self.cmb_exp_group, min_width=240)
+        _setup_combo_box(self.cmb_exp_group, min_width=200)
         self.cmb_exp_group.currentIndexChanged.connect(self._on_explorer_group_changed)
         cl.addWidget(self.cmb_exp_group)
 
@@ -5930,7 +5839,8 @@ class MainWindow(QMainWindow):
         sb_l.addWidget(self.case_timeline_strip, stretch=1)
 
         meta_box = QWidget()
-        meta_box.setFixedWidth(220)
+        meta_box.setMinimumWidth(175)
+        meta_box.setMaximumWidth(220)
         mg = QGridLayout(meta_box)
         mg.setContentsMargins(6, 0, 0, 0)
         mg.setVerticalSpacing(4)

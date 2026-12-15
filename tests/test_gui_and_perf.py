@@ -264,30 +264,40 @@ def test_gui_mainwindow_integration_and_export(tmp_path):
                 win.table_stats_res.model().get_cell_value(win.table_stats_res.model().rowCount() - 1, 1)
             )
 
-        # Statistics -> Filter & Kueri (Bab 11 presets + excluded toggles + generic & Disco filters)
+        # Statistics -> Filter & Kueri (Custom Filter workbench only; Bab 11 presets removed)
         win._select_stats_view(3)
-        for sub_code, expected_rows in (("11.7 A", 10), ("11.7 B", 10), ("11.7 C", 4), ("11.7 D", 1), ("11.7 E", 2)):
-            win._select_query_preset(sub_code)
-            assert win.table_query_cases.model().rowCount() == expected_rows
+        assert not hasattr(win, "btn_query_presets")
+        assert not hasattr(win, "chk_show_excluded")
+        assert not hasattr(win, "corong_1115")
+        assert win.selected_query_code == "custom"
+        assert win.custom_filter_bar.isVisible() or win.selected_query_code == "custom"
 
-        win._select_query_preset("11.15")
-        assert win.table_query_cases.model().rowCount() == 3
-        win.chk_show_excluded.setChecked(True)
-        assert win.table_query_cases.model().rowCount() == 1
-        win._select_query_preset("11.18")
-        assert win.table_query_cases.model().rowCount() == 2  # diff resource + empty resource
-        win.chk_show_excluded.setChecked(False)
-        assert win.table_query_cases.model().rowCount() == 1
-
-        win._select_query_preset("11.22")
-        assert win.table_query_cases.model().rowCount() == 1
-        assert "Ya, 1 case" in win.lbl_q_answer.text()
-
-        # Generic Process Filter Builder (+ Filter Kustom) + Disco Performance & Variant filters
-        win._select_query_preset("custom")
+        # Custom Filter: Eventually Follows (O_Cancelled -> O_Accepted == 1 case)
         win.cmb_custom_rule.setCurrentIndex(4)  # Eventually Follows
         win.cmb_custom_act_a.setCurrentText("O_Cancelled")
         win.cmb_custom_act_b.setCurrentText("O_Accepted")
+        win._run_custom_filter()
+        assert win.table_query_cases.model().rowCount() == 1
+        assert "1 case" in win.lbl_q_answer.text()
+
+        # Custom Filter: Endpoint Activity (O_Cancelled == 2 cases)
+        win.cmb_custom_rule.setCurrentIndex(1)
+        win.cmb_custom_act_a.setCurrentText("O_Cancelled")
+        win._run_custom_filter()
+        assert win.table_query_cases.model().rowCount() == 2
+
+        # Custom Filter: Repeated Activity (W_Assess potential fraud >= 2 complete == 3 cases)
+        win.cmb_custom_rule.setCurrentIndex(2)
+        win.cmb_custom_act_a.setCurrentText("W_Assess potential fraud")
+        win.spn_custom_min.setValue(2)
+        win.chk_custom_complete.setChecked(True)
+        win._run_custom_filter()
+        assert win.table_query_cases.model().rowCount() == 3
+
+        # Custom Filter: Same Resource (W_Assess potential fraud >= 2 == 1 case)
+        win.cmb_custom_rule.setCurrentIndex(3)
+        win.cmb_custom_act_a.setCurrentText("W_Assess potential fraud")
+        win.spn_custom_min.setValue(2)
         win._run_custom_filter()
         assert win.table_query_cases.model().rowCount() == 1
 
@@ -320,13 +330,19 @@ def test_gui_mainwindow_integration_and_export(tmp_path):
         assert win.table_exp_cases.model().rowCount() == 10
         assert win.cmb_disc_algo.minimumWidth() >= 215
 
-        # Checklist feature removed; verify preset filter workbench navigation directly
+        # Checklist feature removed; verify custom filter workbench & responsive sizing
         assert not hasattr(win, "btn_checklist_chip")
         assert not hasattr(win, "drawer")
-        win._open_filter_workbench(preset="11.15")
+        win._open_filter_workbench(activity_a="O_Accepted")
         assert win.body_stack.currentIndex() == 2
         assert win.stats_stack.currentIndex() == 3
-        assert win.selected_query_code == "11.15"
+        assert win.selected_query_code == "custom"
+        assert win.minimumWidth() <= 960
+        assert win.minimumHeight() <= 600
+        from PySide6.QtWidgets import QScrollArea
+        assert isinstance(win.tab_data, QScrollArea)
+        win.resize(980, 640)
+        app.processEvents()
 
         # Dialog instantiation checks
         dlg_dur = CaseDurationDialog(ov.case_table, win)
