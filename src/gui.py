@@ -1,7 +1,7 @@
 """PySide6 Desktop GUI for BPIC17 Event Log Analysis (FBPM Chapter 11 Exercises).
 
 Redesigned according to the unified design specification (Dark Theme reference, 4 tabs,
-single visual focus per screen, giant answer numbers, and Lampiran A checklist drawer).
+single visual focus per screen, and giant answer numbers).
 """
 
 from __future__ import annotations
@@ -2253,209 +2253,6 @@ class ExportDialog(QDialog):
 
 
 # ======================================================================
-# CHECKLIST DRAWER (LAMPIRAN A)
-# ======================================================================
-class ChecklistDrawer(QFrame):
-    """Right-side sliding drawer panel for Lampiran A demonstration checklist."""
-
-    navigate_to_tab = Signal(int)
-    navigate_to_query = Signal(str)
-    progress_changed = Signal(str)
-
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.setFixedWidth(360)
-        self.setObjectName("ChecklistDrawer")
-        self.setStyleSheet(
-            f"QFrame#ChecklistDrawer {{ background-color: {BG_CARD}; "
-            f"border-left: 1px solid {BORDER}; }}"
-        )
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(14)
-
-        # Header: Title + Close button
-        header = QHBoxLayout()
-        title = QLabel("Checklist demo")
-        title.setStyleSheet(f"font-size: 18px; font-weight: 700; color: {TEXT_PRIMARY};")
-        header.addWidget(title)
-
-        header.addStretch()
-
-        btn_close = QPushButton("✕")
-        btn_close.setFixedSize(28, 28)
-        btn_close.setStyleSheet(
-            f"QPushButton {{ background: transparent; border: none; color: {TEXT_MUTED}; "
-            f"font-size: 16px; font-weight: 700; }} QPushButton:hover {{ color: {TEXT_PRIMARY}; }}"
-        )
-        btn_close.clicked.connect(self.hide)
-        header.addWidget(btn_close)
-        layout.addLayout(header)
-
-        # Progress bar + ratio label
-        self.lbl_progress = QLabel("0 dari 10 item selesai")
-        self.lbl_progress.setStyleSheet(f"color: {GREEN}; font-size: 13px; font-weight: 600;")
-        layout.addWidget(self.lbl_progress)
-
-        self.pbar = QProgressBar()
-        self.pbar.setFixedHeight(8)
-        self.pbar.setTextVisible(False)
-        self.pbar.setRange(0, 10)
-        self.pbar.setValue(0)
-        self.pbar.setStyleSheet(
-            f"QProgressBar {{ background-color: {BORDER}; border: none; border-radius: 4px; }} "
-            f"QProgressBar::chunk {{ background-color: {GREEN}; border-radius: 4px; }}"
-        )
-        layout.addWidget(self.pbar)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setStyleSheet("background: transparent; border: none;")
-
-        container = QWidget()
-        container.setStyleSheet("background: transparent;")
-        c_layout = QVBoxLayout(container)
-        c_layout.setContentsMargins(0, 0, 0, 0)
-        c_layout.setSpacing(10)
-
-        # 10 checklist items Tahap 1 (indeks tab Disco: 0=Data, 1=Map, 2=Statistics, 3=Cases, 4=Discovery)
-        self.items_data = [
-            ("Aplikasi dibuka tanpa modifikasi kode", True, 0),
-            ("BPIC17 XES diimpor dan overview tampil", False, 0),
-            ("11.7 A dan B terjawab", False, 2),
-            ("11.7 C, D, E menampilkan filter, jumlah, durasi", False, 2),
-            ("11.15 menampilkan case dengan fraud 2x complete", False, 2),
-            ("11.18 menampilkan bukti resource sama", False, 2),
-            ("11.22 menampilkan count, persentase, order", False, 2),
-            ("Case Explorer dan ekspor CSV berfungsi", False, 3),
-            ("Log sintetis edge cases dimuat", False, 0),
-            ("Seluruh anggota dapat menjelaskan bagiannya", False, 0),
-        ]
-        self._preset_by_idx = {
-            2: "11.7 A",
-            3: "11.7 C",
-            4: "11.15",
-            5: "11.18",
-            6: "11.22",
-        }
-
-        self.checkboxes: List[QCheckBox] = []
-        for i, (text, default_val, target_tab) in enumerate(self.items_data):
-            row = QHBoxLayout()
-            cb = QCheckBox(text)
-            cb.setChecked(default_val)
-            cb.setStyleSheet(f"QCheckBox {{ color: {TEXT_PRIMARY}; font-size: 13px; spacing: 8px; }}")
-            if i < 9:
-                cb.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-                cb.setFocusPolicy(Qt.NoFocus)
-            else:
-                cb.stateChanged.connect(lambda _: self._recompute_progress())
-
-            row.addWidget(cb, stretch=1)
-
-            if i in (1, 2, 3, 4, 5, 6, 7):
-                btn_goto = QPushButton("Buka")
-                btn_goto.setFixedSize(50, 24)
-                btn_goto.setStyleSheet(
-                    f"background-color: transparent; border: none; color: {BLUE_LINK}; font-size: 12px; font-weight: 600;"
-                )
-                if i in self._preset_by_idx:
-                    qc = self._preset_by_idx[i]
-                    btn_goto.clicked.connect(lambda _, q=qc: self.navigate_to_query.emit(q))
-                else:
-                    btn_goto.clicked.connect(lambda _, t=target_tab: self.navigate_to_tab.emit(t))
-                row.addWidget(btn_goto)
-
-            self.checkboxes.append(cb)
-            c_layout.addLayout(row)
-
-        div_t2 = QFrame()
-        div_t2.setFixedHeight(1)
-        div_t2.setStyleSheet(f"background-color: {BORDER}; border: none; margin-top: 8px;")
-        c_layout.addWidget(div_t2)
-
-        lbl_t2 = QLabel("Progres Tahap 2 (Exercise 11.10)")
-        lbl_t2.setStyleSheet(f"background: transparent; border: none; color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 700; margin-top: 6px;")
-        c_layout.addWidget(lbl_t2)
-
-        t2_items = [
-            ("Sepsis Log diimpor dan ringkasan tampil", 0),
-            ("Alpha Miner menghasilkan Petri net", 4),
-            ("Inductive Miner menghasilkan Petri net", 4),
-            ("Soundness dan 4 metrik kualitas dievaluasi", 4),
-            ("Ekspor gambar Petri net atau metrik CSV", 4),
-        ]
-        self.tahap2_checkboxes: List[QCheckBox] = []
-        for text, target_tab in t2_items:
-            row = QHBoxLayout()
-            cb = QCheckBox(text)
-            cb.setChecked(False)
-            cb.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-            cb.setFocusPolicy(Qt.NoFocus)
-            cb.setStyleSheet(f"QCheckBox {{ color: {TEXT_PRIMARY}; font-size: 13px; spacing: 8px; }}")
-            row.addWidget(cb, stretch=1)
-
-            btn_goto = QPushButton("Buka")
-            btn_goto.setFixedSize(50, 24)
-            btn_goto.setStyleSheet(
-                f"background-color: transparent; border: none; color: {BLUE_LINK}; font-size: 12px; font-weight: 600;"
-            )
-            btn_goto.clicked.connect(lambda _, t=target_tab: self.navigate_to_tab.emit(t))
-            row.addWidget(btn_goto)
-            self.tahap2_checkboxes.append(cb)
-            c_layout.addLayout(row)
-
-        c_layout.addStretch()
-        scroll.setWidget(container)
-        layout.addWidget(scroll)
-
-        self._recompute_progress()
-
-    def update_states(
-        self,
-        has_data: bool = False,
-        has_analysis: bool = False,
-        is_bpic17: bool = False,
-        is_synthetic: bool = False,
-        exported: bool = False,
-        is_sepsis: bool = False,
-        has_alpha: bool = False,
-        has_inductive: bool = False,
-        has_eval: bool = False,
-        disc_exported: bool = False,
-    ) -> None:
-        self.checkboxes[0].setChecked(True)  # Item 1 always true
-        self.checkboxes[1].setChecked(has_data and (is_bpic17 or self.checkboxes[1].isChecked()))
-        self.checkboxes[2].setChecked(has_analysis)
-        self.checkboxes[3].setChecked(has_analysis)
-        self.checkboxes[4].setChecked(has_analysis)
-        self.checkboxes[5].setChecked(has_analysis)
-        self.checkboxes[6].setChecked(has_analysis)
-        if exported:
-            self.checkboxes[7].setChecked(True)
-        self.checkboxes[8].setChecked(is_synthetic or self.checkboxes[8].isChecked())
-
-        self.tahap2_checkboxes[0].setChecked(is_sepsis or self.tahap2_checkboxes[0].isChecked())
-        self.tahap2_checkboxes[1].setChecked(has_alpha or self.tahap2_checkboxes[1].isChecked())
-        self.tahap2_checkboxes[2].setChecked(has_inductive or self.tahap2_checkboxes[2].isChecked())
-        self.tahap2_checkboxes[3].setChecked(has_eval or self.tahap2_checkboxes[3].isChecked())
-        self.tahap2_checkboxes[4].setChecked(disc_exported or self.tahap2_checkboxes[4].isChecked())
-        self._recompute_progress()
-
-    def _recompute_progress(self) -> None:
-        done = sum(1 for cb in self.checkboxes if cb.isChecked())
-        total = len(self.checkboxes)
-        self.pbar.setValue(done)
-        self.lbl_progress.setText(f"{done} dari {total} item selesai")
-        self.progress_changed.emit(f"{done}/{total}")
-
-    def get_progress_text(self) -> str:
-        done = sum(1 for cb in self.checkboxes if cb.isChecked())
-        return f"{done}/10"
-
-
-# ======================================================================
 # DATA CONTAINER BUNDLE & WORKER THREAD
 # ======================================================================
 @dataclass
@@ -2664,14 +2461,6 @@ class MainWindow(QMainWindow):
         self.worker: Optional[AnalysisWorker] = None
         self.discovery_result: Optional[DiscoveryRunResult] = None
         self.discovery_worker: Optional[DiscoveryWorker] = None
-        self.has_exported: bool = False
-        self.has_disc_exported: bool = False
-        self.seen_bpic17: bool = False
-        self.seen_synthetic: bool = False
-        self.seen_sepsis: bool = False
-        self.seen_alpha: bool = False
-        self.seen_inductive: bool = False
-        self.seen_disc_eval: bool = False
         self.f02_unit: str = "hari"  # "hari", "jam", "detik"
         self.f02_precision: int = 2
         self.selected_query_code: str = "11.7 A"
@@ -2774,16 +2563,7 @@ class MainWindow(QMainWindow):
 
         root_layout.addWidget(content_container, stretch=1)
 
-        # 3. Right Checklist Drawer (Lampiran A)
-        self.drawer = ChecklistDrawer(self)
-        self.drawer.navigate_to_tab.connect(self._on_navigate_from_drawer)
-        self.drawer.navigate_to_query.connect(self._on_navigate_query_from_drawer)
-        self.drawer.progress_changed.connect(lambda p: self.btn_checklist_chip.setText(f"Checklist {p}"))
-        self.drawer.hide()
-        root_layout.addWidget(self.drawer)
-        self.btn_checklist_chip.setText(f"Checklist {self.drawer.get_progress_text()}")
-
-        # 4. Status Bar
+        # 3. Status Bar
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage("Siap. Silakan muat berkas XES.")
@@ -2835,19 +2615,7 @@ class MainWindow(QMainWindow):
 
         h_layout.addStretch()
 
-        # Right: Checklist Chip, Ganti Data Dropdown, Ekspor Button
-        self.btn_checklist_chip = QPushButton("Checklist 0/10")
-        self.btn_checklist_chip.setFixedHeight(34)
-        self.btn_checklist_chip.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_checklist_chip.setStyleSheet(
-            "QPushButton { background-color: rgba(255, 255, 255, 0.08); "
-            "border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 8px; "
-            "color: #FFFFFF; font-size: 13px; font-weight: 600; padding: 0 14px; } "
-            "QPushButton:hover { background-color: rgba(255, 255, 255, 0.15); }"
-        )
-        self.btn_checklist_chip.clicked.connect(self._toggle_drawer)
-        h_layout.addWidget(self.btn_checklist_chip)
-
+        # Right: Ganti Data Dropdown, Ekspor Button
         self.btn_ganti_data = QPushButton("Ganti data ▾")
         self.btn_ganti_data.setFixedHeight(34)
         self.btn_ganti_data.setCursor(QCursor(Qt.PointingHandCursor))
@@ -3589,14 +3357,6 @@ class MainWindow(QMainWindow):
         self._render_discovery_result()
         self._set_discovery_controls_enabled(True)
 
-        if result.algorithm_key == "alpha":
-            self.seen_alpha = True
-        elif result.algorithm_key == "inductive":
-            self.seen_inductive = True
-        if result.evaluation_time_seconds is not None:
-            self.seen_disc_eval = True
-        self._sync_checklist_drawer()
-
     def _render_discovery_result(self) -> None:
         res = self.discovery_result
         if res is None:
@@ -3664,8 +3424,6 @@ class MainWindow(QMainWindow):
             return
         try:
             self.petri_view.export_png(path, scale=2.0)
-            self.has_disc_exported = True
-            self._sync_checklist_drawer()
             QMessageBox.information(self, "Ekspor Berhasil", f"Gambar Petri net disimpan ke:\n{path}")
         except Exception as exc:
             QMessageBox.critical(self, "Ekspor PNG Gagal", str(exc))
@@ -3681,8 +3439,6 @@ class MainWindow(QMainWindow):
             return
         try:
             self.petri_view.export_svg(path)
-            self.has_disc_exported = True
-            self._sync_checklist_drawer()
             QMessageBox.information(self, "Ekspor Berhasil", f"Gambar vektor Petri net disimpan ke:\n{path}")
         except Exception as exc:
             QMessageBox.critical(self, "Ekspor SVG Gagal", str(exc))
@@ -3698,26 +3454,9 @@ class MainWindow(QMainWindow):
             return
         try:
             export_discovery_metrics_csv(path, self.discovery_result)
-            self.has_disc_exported = True
-            self._sync_checklist_drawer()
             QMessageBox.information(self, "Ekspor Berhasil", f"Metrik process discovery disimpan ke:\n{path}")
         except Exception as exc:
             QMessageBox.critical(self, "Ekspor CSV Gagal", str(exc))
-
-    def _sync_checklist_drawer(self) -> None:
-        self.drawer.update_states(
-            has_data=self.bundle is not None,
-            has_analysis=self.bundle is not None,
-            is_bpic17=self.seen_bpic17,
-            is_synthetic=self.seen_synthetic,
-            exported=self.has_exported,
-            is_sepsis=self.seen_sepsis,
-            has_alpha=self.seen_alpha,
-            has_inductive=self.seen_inductive,
-            has_eval=self.seen_disc_eval,
-            disc_exported=self.has_disc_exported,
-        )
-        self.btn_checklist_chip.setText(f"Checklist {self.drawer.get_progress_text()}")
 
     # ------------------------------------------------------------------
     # TAB 2: MAP (DISCO-STYLE DFG + PROCESS ANIMATION + SECONDARY METRICS)
@@ -5308,18 +5047,6 @@ class MainWindow(QMainWindow):
             return self._custom_filter_result.case_summary_df
         return None
 
-    def _mark_exported(self) -> None:
-        self.has_exported = True
-        if self.bundle is not None:
-            fname_low = self.bundle.report.file_name.lower()
-            if "synthetic" in fname_low:
-                self.seen_synthetic = True
-            elif "sepsis" in fname_low:
-                self.seen_sepsis = True
-            else:
-                self.seen_bpic17 = True
-        self._sync_checklist_drawer()
-
     def _export_table_csv(self, table_view: QTableView, label: str) -> None:
         if not self.bundle:
             QMessageBox.warning(self, "Belum Ada Hasil", "Silakan muat berkas XES terlebih dahulu.")
@@ -5339,7 +5066,6 @@ class MainWindow(QMainWindow):
                 if isinstance(model, Simple3ColTableModel):
                     df = pd.DataFrame(model._rows, columns=model._headers)
                     df.to_csv(path, index=False, encoding="utf-8-sig")
-            self._mark_exported()
             QMessageBox.information(self, "Ekspor Berhasil", f"Tabel soal {label} disimpan ke:\n{path}")
         except Exception as exc:
             QMessageBox.critical(self, "Ekspor Gagal", str(exc))
@@ -5988,20 +5714,6 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # ACTIONS & LOGIC HANDLERS
     # ------------------------------------------------------------------
-    def _toggle_drawer(self) -> None:
-        if self.drawer.isVisible():
-            self.drawer.hide()
-        else:
-            self.drawer.show()
-
-    def _on_navigate_from_drawer(self, tab_idx: int) -> None:
-        self._set_active_tab(tab_idx)
-        self.drawer.hide()
-
-    def _on_navigate_query_from_drawer(self, query_code: str) -> None:
-        self._open_filter_workbench(preset=query_code)
-        self.drawer.hide()
-
     def _show_about_dialog(self) -> None:
         dlg = AboutDialog(self)
         dlg.exec()
@@ -6312,18 +6024,6 @@ class MainWindow(QMainWindow):
         self._render_cases_variants_list()
         self._on_explorer_group_changed()
 
-        # 4. Update Checklist Drawer
-        fname_low = rep.file_name.lower()
-        is_syn = "synthetic" in fname_low
-        is_sep = "sepsis" in fname_low
-        if is_syn:
-            self.seen_synthetic = True
-        elif is_sep:
-            self.seen_sepsis = True
-        else:
-            self.seen_bpic17 = True
-        self._sync_checklist_drawer()
-
     def _refresh_all_numbers_precision(self) -> None:
         b = self.bundle
         if not b:
@@ -6401,7 +6101,6 @@ class MainWindow(QMainWindow):
                         b.context, b.overview, b.ex117, b.ex1115, b.ex1118, b.ex1122
                     )
                     sum_df.to_csv(path, index=False, encoding="utf-8-sig")
-                    self._mark_exported()
                     QMessageBox.information(self, "Ekspor Berhasil", f"Ringkasan jawaban disimpan ke:\n{path}")
 
             elif choice == 2:
@@ -6412,7 +6111,6 @@ class MainWindow(QMainWindow):
                         exported = export_all_to_directory(
                             out_dir, b.context, b.overview, b.ex117, b.ex1115, b.ex1118, b.ex1122
                         )
-                        self._mark_exported()
                         QMessageBox.information(
                             self,
                             "Ekspor Berhasil",
@@ -6427,7 +6125,6 @@ class MainWindow(QMainWindow):
                     )
                     if path:
                         df.to_csv(path, index=False, encoding="utf-8-sig")
-                        self._mark_exported()
                         QMessageBox.information(self, "Ekspor Berhasil", f"{title} disimpan ke:\n{path}")
 
             elif choice == 3:
@@ -6444,7 +6141,6 @@ class MainWindow(QMainWindow):
                     )
                     with open(path, "w", encoding="utf-8") as f:
                         f.write(html_txt)
-                    self._mark_exported()
                     QMessageBox.information(self, "Ekspor Berhasil", f"Laporan HTML disimpan ke:\n{path}")
         except Exception as exc:
             QMessageBox.critical(self, "Ekspor Gagal", str(exc))

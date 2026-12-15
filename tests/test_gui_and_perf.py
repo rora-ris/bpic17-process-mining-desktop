@@ -154,7 +154,7 @@ def test_11_22_vectorized_details_and_excluded_ids(tmp_path):
 
 
 def test_gui_mainwindow_integration_and_export(tmp_path):
-    """Headless PySide6 integration test exercising all 5 Disco + Discovery tabs, dialogs, drawer, and exports."""
+    """Headless PySide6 integration test exercising all 5 Disco + Discovery tabs, dialogs, and exports."""
     app = QApplication.instance() or QApplication(sys.argv)
     xes_path = str(tmp_path / "synthetic_edge_cases.xes")
     generate_synthetic_xes_file(xes_path)
@@ -293,11 +293,10 @@ def test_gui_mainwindow_integration_and_export(tmp_path):
         win._on_explorer_reset()
         assert win.table_exp_cases.model().rowCount() == 10
 
-        # ChecklistDrawer navigation & item 10 check
-        assert "7/10" in win.btn_checklist_chip.text()
-        win.drawer.checkboxes[9].setChecked(True)
-        assert "8/10" in win.btn_checklist_chip.text()
-        win._on_navigate_query_from_drawer("11.15")
+        # Checklist feature removed; verify preset filter workbench navigation directly
+        assert not hasattr(win, "btn_checklist_chip")
+        assert not hasattr(win, "drawer")
+        win._open_filter_workbench(preset="11.15")
         assert win.body_stack.currentIndex() == 2
         assert win.stats_stack.currentIndex() == 3
         assert win.selected_query_code == "11.15"
