@@ -1,83 +1,100 @@
-# Aplikasi Desktop Process Mining General-Purpose (Python & PM4Py)
+# Process Mining Desktop Analyzer (Python, PM4Py & PySide6)
 
-Aplikasi desktop berbasis **Python**, **PM4Py**, dan **PySide6 (Qt)** yang bersifat *general-purpose* untuk mengimpor, memvalidasi, mengeksplorasi, dan menganalisis berkas event log XES (`.xes` / `.xes.gz`), menjawab Latihan Bab 11 *Fundamentals of Business Process Management (FBPM)* (**BPIC17**: Exercise 11.7 A–E, 11.15, 11.18, dan 11.22), serta melakukan **Process Discovery (Alpha Miner & Inductive Miner), Visualisasi Petri Net, Pemeriksaan Soundness, dan Evaluasi 4 Dimensi Kualitas Model** (**Exercise 11.10 — Sepsis Cases** maupun event log XES lainnya).
-
----
-
-## 1. Fitur Utama Aplikasi (F01–F12)
-
-Antarmuka mengadopsi tata letak **6-Tab Light Mode** sesuai [`DESIGN.md`](DESIGN.md), dilengkapi panel geser **Checklist Demo**, dropdown **Ganti data**, dan modal **Ekspor**:
-
-1. **F01, F02 & F08 — Tab `Data` (Impor, Validasi XES, Overview & Statistika Dasar)**
-   - Memilih berkas `.xes` atau `.xes.gz` melalui menu **Ganti data** (`Impor Berkas XES...`, `Muat Dataset Sepsis Cases (.xes.gz)`, `Muat Dataset BPIC17 (.xes.gz)`, `Muat Log Sintetis Edge Cases`, `Jalankan Ulang Semua Analisis`).
-   - Mengimpor event log secara *asynchronous* menggunakan `pm4py.read_xes` di *worker thread* (`QThread`) dengan bar progres bertahap agar antarmuka tetap responsif (*non-blocking UI*).
-   - Memvalidasi atribut wajib (`case:concept:name`, `concept:name`, `time:timestamp`) dan mendeteksi atribut opsional (`lifecycle:transition`, `org:resource`, `org:group`, `OfferID`, serta atribut domain lainnya seperti `Diagnose`, `Age`, `CRP`) dengan indikator *chip* status serta banner peringatan apabila ada timestamp tidak kronologis atau atribut kosong.
-   - Menampilkan 5 kartu ringkasan (`Case`, `Event`, `Aktivitas`, `Resource unik`, `Rata-rata durasi`), grafik top 5 aktivitas, distribusi *lifecycle*, statistik durasi (`Minimum`, `Median`, `Maksimum`, `Simpangan baku`, `Rentang waktu`) dengan tombol satuan `Hari` / `Jam` / `Detik` dan pengatur ketelitian global (`2 desimal` / `4 desimal`), histogram sebaran durasi berbatas 45 hari (*Fast vs Slow Cases*, *Example 11.10*), serta dialog **Daftar case dan durasi** dan **Lihat semua aktivitas**.
-2. **F09–F12 — Tab `Process Discovery` (Tahap 2: Exercise 11.10 & General-Purpose)**
-   - **F09 · Process Discovery**: Menjalankan **Alpha Miner (Default)** (`pm4py.discover_petri_net_alpha`) dan **Inductive Miner** (`pm4py.discover_petri_net_inductive`, default `noise_threshold = 0.00`) pada event log dan urutan trace yang identik, dengan opsi cakupan seluruh log atau subset berbasis case. Mencatat jumlah case/event dievaluasi, parameter, versi PM4Py, serta waktu discovery murni (tidak termasuk impor dan render).
-   - **F10 · Visualisasi Petri Net**: Merender Petri net interaktif dalam aplikasi menggunakan `PetriNetGraphicsView` (`QGraphicsView` + tata letak berlapis *Left-to-Right* NetworkX) dengan pembedaan visual *place*, *initial marking* (hijau `IM`), *final marking* (biru tua `FM`), *visible transition*, *silent transition* (`τ`), *arc*, kontrol `Zoom -`, `Zoom +`, `Fit`, `100%`, pan dengan mouse, serta ekspor gambar **PNG** dan **SVG**.
-   - **F11 · Correctness (Soundness)**: Memeriksa soundness model dengan `pm4py.check_soundness(net, im, fm)` (memparse pasangan tuple `(bool, diagnostics)` secara akurat; untuk model besar yang mengalami timeout pada Woflan dilengkapi verifikasi aman `pm4py.analysis.check_is_sound` / `convert_to_powl`), menampilkan status **Sound**, **Not Sound**, atau **N/A** beserta alasan/diagnostik.
-   - **F12 · Kualitas Model**: Menghitung **Fitness** (`pm4py.fitness_token_based_replay` → `log_fitness`), **Precision** (`pm4py.precision_token_based_replay`), **Generalization** (`pm4py.generalization_tbr`), dan **Simplicity** (`pm4py.simplicity_petri_net`) dengan parameter default PM4Py, serta menampilkan `N/A` dan penyebabnya bila suatu metrik gagal (tanpa mengganti kegagalan dengan angka `0`), dilengkapi interpretasi dinamis dan ekspor metrik CSV.
-3. **F03 — Tab `Exercise 11.7` (A–E)**
-   - Menghitung ke-5 subsoal (11.7 A, B, C, D, E) dari log aktif tanpa nilai *hard-coded*.
-   - Memisahkan secara tegas aturan **Contains** (`O_Accepted` pada 11.7 C dan `O_Refused` pada 11.7 D, tanpa memaksakan eksklusivitas) dari aturan **Endpoint / Event Terakhir** (`O_Cancelled` pada 11.7 E).
-   - Mempertahankan konteks trace utuh saat menghitung *cycle time* masing-masing kelompok dan menyajikan bukti trace di `StripAlur`.
-4. **F04 & F05 — Tab `Exercise 11.15 & 11.18` (Pengulangan Complete & Resource Sama)**
-   - **11.15**: Memilih case di mana `W_Assess potential fraud` diselesaikan (`lifecycle:transition == 'complete'`) minimal 2 kali.
-   - **11.18**: Melanjutkan F04 dengan syarat $\ge 2$ kejadian `complete` pada satu case dilakukan oleh `org:resource` yang identik dan valid (nilai kosong/`NaN`/`UNKNOWN` tidak pernah dianggap sebagai satu resource yang sama).
-   - Menyediakan **Corong penyaringan pengulangan dan resource** serta kotak centang **`Tampilkan case yang tidak lolos`** untuk membuktikan efek filter *complete-only* (290 case tereliminasi pada BPIC17) dan filter *same-resource* (10 case tereliminasi pada BPIC17).
-5. **F06 — Tab `Exercise 11.22` (Urutan Event `O_Cancelled` $\rightarrow$ `O_Accepted`)**
-   - Memilih case yang memiliki pasangan posisi $i < j$ dalam trace di mana event ke-$i$ adalah `O_Cancelled` dan event ke-$j$ adalah `O_Accepted` (*eventually follows*, tidak harus bersebelahan).
-   - Menampilkan jumlah case, persentase terhadap denominator total case aktif, posisi indeks event pembukti, `StripAlur` bukti urutan, serta analisis tambahan terpisah pada level `OfferID` (Bagian 7.3).
-6. **F07 — Tab `Case Explorer`, Checklist Demo, & Modal `Ekspor`**
-   - **Case Explorer**: Pencarian Case ID dengan *debounce* (`180 ms`), dropdown filter per kelompok soal (dengan tampilan jumlah dan persentase terhadap total case), penyorotan baris kejadian bukti di trace lengkap, tampilan sub-teks *lifecycle*, serta opsi kolom detail dinamis (`Offer ID` & `Event ID` untuk BPIC17, atau atribut event aktif seperti `org:group`, `Diagnose`, `CRP` untuk Sepsis).
-   - **Checklist Demo**: Panel geser kanan yang memantau progres butir demonstrasi Tahap 1 maupun Tahap 2 secara otomatis maupun manual.
-   - **Ekspor (CSV & HTML)**: Modal **Ekspor** di header (serta tombol `Ekspor CSV soal ini` di tiap tab soal dan `Ekspor PNG` / `Ekspor SVG` / `Ekspor Metrik CSV` di tab `Process Discovery`).
+Aplikasi desktop *general-purpose* berbasis **Python**, **PM4Py**, dan **PySide6 (Qt)** untuk mengimpor, memvalidasi, mengeksplorasi, menyaring, dan memodelkan event log XES (`.xes` / `.xes.gz`). Aplikasi ini menjawab seluruh soal Latihan Bab 11 *Fundamentals of Business Process Management (FBPM)* pada **BPI Challenge 2017** (Exercise 11.7 A–E, 11.15, 11.18, dan 11.22), sekaligus mendukung **Process Discovery (Alpha Miner, Inductive Miner, & Heuristics Miner), Visualisasi Petri Net, Pemeriksaan Soundness, dan Evaluasi 4 Dimensi Kualitas Model** untuk **Exercise 11.10 (Sepsis Cases)** maupun dataset XES lainnya.
 
 ---
 
-## 2. Struktur Folder Proyek
+## 1. Fitur Utama Aplikasi
+
+Antarmuka mengadopsi tata letak **5-Tab Light Mode** (*Fluxicon Disco-aligned + Process Discovery*) sesuai [`docs/DESIGN.md`](docs/DESIGN.md), dilengkapi bilah header datar dengan dialog info lingkungan (`ⓘ`), dropdown **Ganti data ▾** (`Impor Berkas XES (.xes / .xes.gz)...`, `Jalankan Ulang Semua Analisis`), banner status filter aktif (*stackable* dengan tombol `Reset ke Log Penuh`), serta modal **Ekspor** (CSV ringkasan, CSV per soal / paket lengkap 11 berkas, dan laporan HTML mandiri):
+
+1. **Tab `Data` — Impor, Validasi XES, Overview & Statistika Dasar (F01, F02 & F08)**
+   - Mengimpor event log `.xes` / `.xes.gz` secara *asynchronous* menggunakan `pm4py.read_xes` (diakselerasi `r4pm` / `rustxes`) di *worker thread* (`QThread`) agar antarmuka tetap responsif (*non-blocking UI*).
+   - Memvalidasi atribut wajib (`case:concept:name`, `concept:name`, `time:timestamp`) dan mendeteksi atribut opsional (`lifecycle:transition`, `org:resource`, `org:group`, `OfferID`, serta atribut domain seperti `Diagnose`, `Age`, `CRP`) dengan indikator *chip* status dan banner peringatan apabila ada timestamp tidak kronologis atau atribut kosong.
+   - Menampilkan 5 kartu ringkasan (`Case`, `Event`, `Aktivitas`, `Resource unik`, `Rata-rata durasi`), grafik top 5 aktivitas (`Lihat semua ... aktivitas`), distribusi *lifecycle*, statistik durasi (`Minimum`, `Median`, `Maksimum`, `Simpangan baku`, `Rentang waktu`) dengan tombol satuan `Hari` / `Jam` / `Detik` dan ketelitian global (`2 desimal` / `4 desimal`), histogram sebaran durasi batas 45 hari (*Fast vs Slow Cases*), serta dialog **Daftar case dan durasi** dan **Rincian Fast vs Slow**.
+2. **Tab `Map` — Directly-Follows Graph (DFG) Waterfall & Animasi Proses**
+   - Merender peta proses DFG interaktif (`DfgGraphicsView`) dengan tata letak *waterfall* berarah, kontrol `Zoom`, `Fit`, `100%`, kotak pencarian aktivitas, serta klik node untuk menampilkan rincian atau langsung menyaring aktivitas ke log aktif.
+   - Menyediakan panel **Detail Peta Proses** dengan dua slider vertikal (`Aktivitas %` dan `Jalur %`), pilihan metrik utama (`Frekuensi` vs `Performa` beserta metrik sekunder), serta kontrol **▶ Animasi** (*Play/Pause*, kecepatan `1x` / `2x` / `5x`, dan *scrubber* lini masa).
+3. **Tab `Statistics` — Ringkasan Global, Aktivitas, Resource & Filter Kustom (F03–F06)**
+   - **`Ringkasan`**: 6 pilihan grafik (`Event dari waktu ke waktu`, `Case aktif per waktu`, `Varian case`, `Event per case`, `Durasi case`, `Utilisasi resource`), panel KPI kanan, dan tabel `Cases` / `Variants` interaktif.
+   - **`Aktivitas` & `Resource`**: Tabel kelas aktivitas dan beban kerja resource dengan pencarian instan dan *inline proportional bar*.
+   - **`Filter & Kueri`**: Bilah filter kustom responsif (`FlowLayout`) dengan **9 aturan filter**:
+     1. `Contains Activity`
+     2. `Endpoint Activity (Akhir Trace)`
+     3. `Repeated Activity (>= N kali)`
+     4. `Same Resource (>= N kali)`
+     5. `Eventually Follows (A -> B)`
+     6. `Performance (Durasi Hari)`
+     7. `Top Varian (Variation)`
+     8. `Activity Filter (Custom String)` — mendukung multi-kata kunci dipisahkan koma dan mode `Starts with`, `Contains`, `Ends with`, `Exact`, serta `Regex` dengan opsi `Peka huruf`
+     9. `Lifecycle Filter` — daftar *chip* nilai `lifecycle:transition` yang diambil dinamis dari dataset aktif beserta jumlah event-nya (`Pilih Semua` / `Kosongkan`)
+   - Filter `Activity` dan `Lifecycle` mendukung cakupan `Simpan event cocok`, `Kecualikan event cocok`, dan `Simpan case yang memuat`, disertai tabel bukti, `StripAlur`, `Ekspor CSV hasil ini`, serta tombol **`Terapkan ke Log Aktif`** (*stackable* lintas tab termasuk `Map`, `Cases`, dan `Discovery`).
+4. **Tab `Cases` — Eksplorasi 3-Panel Varian & Jejak Kasus (F07)**
+   - Panel kiri daftar `Variants`, panel tengah pencarian `Case ID` (*debounce* `180 ms`) + dropdown kelompok filter Bab 11 (`11.7 C`, `11.7 D`, `11.7 E`, `11.15`, `11.18`, `11.22`), serta panel kanan `CaseTimelineStripWidget` dan switcher **`Graph` | `Table`** dengan opsi detail atribut dinamis (`Offer ID` & `Event ID` pada BPIC17, atau atribut domain seperti `org:group`, `Diagnose`, `CRP` pada Sepsis).
+5. **Tab `Discovery` — Process Discovery, Visualisasi Petri Net, Soundness & Kualitas Model (F09–F12)**
+   - **F09 · Process Discovery**: Mendukung **3 algoritma** pada DataFrame dan urutan trace yang identik — **Alpha Miner (Default)** (`pm4py.discover_petri_net_alpha`), **Inductive Miner** (`pm4py.discover_petri_net_inductive` dengan `noise_threshold`), dan **Heuristics Miner** (`pm4py.discover_petri_net_heuristics` dengan `dependency_threshold`) — dengan pilihan cakupan `Seluruh log` atau `Subset case` yang menghormati filter log aktif.
+   - **F10 · Visualisasi Petri Net**: Kanvas `PetriNetGraphicsView` dengan tata letak berlapis *Left-to-Right* (NetworkX), pembedaan visual *place*, *initial marking* (hijau `IM`), *final marking* (biru tua `FM`), *visible transition*, *silent transition* (`τ`), *arc*, pill statistik terpisah (`Place`, `Visible transition`, `Silent transition (tau)`, `Arc`), kontrol `Zoom -`, `Zoom +`, `Fit`, `100%`, serta ekspor **PNG** dan **SVG**.
+   - **F11 · Correctness (Soundness)**: Pemeriksaan soundness dengan `pm4py.check_soundness` (dilengkapi proteksi *timeout* subprocess + verifikasi `pm4py.analysis.check_is_sound` / `convert_to_powl` untuk model kompleks), menampilkan `Sound`, `Not Sound`, atau `N/A` beserta diagnostiknya.
+   - **F12 · Kualitas Model**: Menghitung **Fitness** (`fitness_token_based_replay` → `log_fitness`), **Precision** (`precision_token_based_replay`), **Generalization** (`generalization_tbr`), dan **Simplicity** (`simplicity_petri_net`), menampilkan `N/A` bila metrik gagal (tanpa mengganti dengan `0`), disertai interpretasi dinamis dan tombol **Ekspor Metrik CSV**.
+
+---
+
+## 2. Dokumentasi Proyek
+
+Seluruh laporan akademik, catatan pengembangan, dan panduan desain antarmuka berada di folder [`docs/`](docs/):
+
+- [**Laporan Proyek Tahap 1 — BPIC17 (Bab 11 FBPM)**](docs/LAPORAN_PROYEK_TAHAP_1.md) — Metodologi filter, jawaban lengkap Exercise 11.7 A–E, 11.15, 11.18, 11.22, bukti kasus, analisis perbandingan, dan uji kasus tepi.
+- [**Laporan Proyek Tahap 2 — Process Discovery & Sepsis Cases (Exercise 11.10)**](docs/LAPORAN_PROYEK_TAHAP_2.md) — Perbandingan eksperimen Alpha Miner, Inductive Miner, dan Heuristics Miner, pemeriksaan soundness, serta interpretasi 4 dimensi kualitas model.
+- [**Catatan Proyek & Log Pengembangan**](docs/CATATAN_PROYEK.md) — Catatan revisi *general-purpose* Tahap 1, ringkasan fitur Tahap 2 & *filtering*, penataan struktur proyek, serta bukti verifikasi regresi terbaru.
+- [**Panduan Desain & Implementasi UI**](docs/DESIGN.md) — Spesifikasi palet warna *Light Mode*, tipografi, aturan antarmuka, struktur 5 tab, dan standar PySide6 untuk skala data besar.
+
+---
+
+## 3. Struktur Folder Proyek
 
 ```text
 Proyek Datmin/
 ├── main.py                                    # Entrypoint utama aplikasi desktop PySide6 (--file, --sepsis, --synthetic)
 ├── requirements.txt                           # Daftar dependency Python beserta versinya
 ├── pytest.ini                                 # Konfigurasi pengujian unit pytest
-├── DESIGN.md                                  # Panduan desain & token antarmuka PySide6 (Light Mode)
-├── README.md                                  # Dokumentasi instalasi, arsitektur, dan petunjuk penggunaan
-├── CATATAN_REVISI_TAHAP_1.md                  # Catatan revisi general-purpose Tahap 1 dan bukti uji ulang
-├── LAPORAN_PROYEK_TAHAP_1.md                  # Laporan lengkap Tahap 1 (BPIC17, Bab 11 FBPM)
-├── LAPORAN_PROYEK_TAHAP_2.md                  # Laporan lengkap Tahap 2 (Exercise 11.10 Sepsis Cases & evaluasi model)
-├── BPI Challenge 2017.xes.gz                  # Dataset BPIC17 (31.509 traces, 1.202.267 events)
-├── DATA.xml                                   # Metadata resmi dataset BPI Challenge 2017
+├── README.md                                  # Dokumentasi instalasi, fitur, struktur proyek, dan penggunaan
+├── docs/
+│   ├── LAPORAN_PROYEK_TAHAP_1.md              # Laporan lengkap Tahap 1 (BPIC17, Bab 11 FBPM)
+│   ├── LAPORAN_PROYEK_TAHAP_2.md              # Laporan lengkap Tahap 2 (Exercise 11.10 Sepsis Cases & evaluasi model)
+│   ├── CATATAN_PROYEK.md                      # Catatan revisi Tahap 1, log pengembangan Tahap 2, dan bukti uji ulang
+│   └── DESIGN.md                              # Panduan desain & token antarmuka PySide6 (5-Tab Light Mode)
 ├── src/
-│   ├── __init__.py                            # Metadata paket aplikasi
+│   ├── __init__.py                            # Metadata paket aplikasi (v2.0.0)
 │   ├── core.py                                # Impor XES PM4Py, validasi atribut umum (F01/F08), & pre-komputasi trace O(N)
-│   ├── analyzer.py                            # Mesin analisis F02 (Overview) dan F03-F06 (11.7, 11.15, 11.18, 11.22)
-│   ├── discovery.py                           # Mesin Process Discovery (Alpha & Inductive), soundness, & 4 metrik kualitas PM4Py
+│   ├── analyzer.py                            # Mesin analisis Overview, Bab 11, DFG, varian, resource, timeline, & filter kustom
+│   ├── discovery.py                           # Mesin Process Discovery (Alpha, Inductive, Heuristics), soundness, & 4 metrik kualitas
 │   ├── petri_view.py                          # Tata letak graf Petri net (NetworkX) & kanvas Qt interaktif + ekspor PNG/SVG
-│   ├── exporter.py                            # Modul ekspor CSV, metrik discovery CSV, dan generator laporan HTML
+│   ├── exporter.py                            # Modul ekspor CSV granular, paket 11 berkas, metrik discovery CSV, & laporan HTML
 │   ├── synthetic.py                           # Generator log XES sintetis untuk 8 skenario edge cases
-│   └── gui.py                                 # Antarmuka pengguna desktop PySide6 (6 tab + virtual model + QThread)
+│   └── gui.py                                 # Antarmuka pengguna desktop PySide6 (5 tab, model virtual, & QThread workers)
 ├── tests/
 │   ├── test_edge_cases.py                     # 9 pengujian unit pytest untuk 8 skenario edge cases Tahap 1
 │   ├── test_f01_f02_data_processing.py        # 10 pengujian unit hardening F01 & konsistensi metrik F02
-│   ├── test_gui_and_perf.py                   # 5 pengujian unit & integrasi PySide6 GUI + fallback interleaved trace
-│   └── test_discovery_and_metrics.py          # 7 pengujian unit & integrasi Process Discovery, Petri net, soundness, & Sepsis
+│   ├── test_gui_and_perf.py                   # 5 pengujian unit & integrasi GUI, target ekspor, dan fallback trace teracak
+│   ├── test_discovery_and_metrics.py          # 7 pengujian unit & integrasi Alpha/Inductive/Heuristics, soundness, & Sepsis
+│   └── test_filtering.py                      # 5 pengujian unit & integrasi Activity Filter (string/regex) & Lifecycle Filter
 ├── data/
-│   ├── BPI Challenge 2017.xes.gz              # Salinan dataset BPIC17 di folder data/
-│   ├── Sepsis Cases - Event Log.xes.gz        # Dataset Sepsis Cases (1.050 cases, 15.214 events, Exercise 11.10)
-│   └── synthetic_edge_cases.xes               # File XES log sintetis (10 case, 32 event) hasil generator
+│   ├── BPI Challenge 2017.xes.gz              # Dataset BPIC17 (31.509 case, 1.202.267 event; diabaikan di git)
+│   ├── DATA.xml                               # Metadata resmi dataset BPI Challenge 2017
+│   ├── Sepsis Cases - Event Log.xes.gz        # Dataset Sepsis Cases (1.050 case, 15.214 event, Exercise 11.10; diabaikan di git)
+│   └── synthetic_edge_cases.xes               # Berkas XES log sintetis (10 case, 32 event) untuk pengujian kasus tepi
 ├── outputs/
-│   ├── bpic17/                                # Hasil ekspor lengkap CSV & HTML pada BPIC17
-│   ├── sepsis/                                # Hasil ekspor PNG, SVG, dan CSV metrik Alpha & Inductive pada Sepsis Cases
-│   └── synthetic/                             # Hasil ekspor CSV dan laporan HTML pada log sintetis
-└── screenshots/                               # Tangkapan layar antarmuka dan bukti jejak kasus
+│   ├── bpic17/                                # Hasil ekspor lengkap 10 CSV & laporan HTML pada BPIC17
+│   ├── sepsis/                                # Hasil ekspor PNG, SVG, & CSV metrik (Alpha, Inductive, Heuristics) pada Sepsis Cases
+│   └── synthetic/                             # Hasil ekspor lengkap CSV & laporan HTML pada log sintetis
+└── screenshots/
+    ├── bpic17/                                # 8 tangkapan layar antarmuka terbaru pada dataset BPIC17
+    └── sepsis/                                # 5 tangkapan layar antarmuka terbaru pada dataset Sepsis Cases
 ```
 
 ---
 
-## 3. Langkah Instalasi dan Menjalankan Aplikasi
+## 4. Langkah Instalasi dan Menjalankan Aplikasi
 
 ### Prasyarat Lingkungan
 - **OS**: Windows / macOS / Linux
@@ -100,16 +117,15 @@ pip install -r requirements.txt
 ```powershell
 python main.py
 ```
-Atau langsung memuat dataset **Sepsis Cases** (Exercise 11.10):
+Atau langsung memuat dataset tertentu saat aplikasi dibuka:
 ```powershell
+# Dataset Sepsis Cases (Exercise 11.10)
 python main.py --sepsis
-```
-Atau langsung memuat dataset **BPIC17** saat aplikasi dibuka:
-```powershell
-python main.py --file "BPI Challenge 2017.xes.gz"
-```
-Atau langsung memuat log sintetis pengujian *edge cases*:
-```powershell
+
+# Dataset BPI Challenge 2017 (Bab 11 FBPM)
+python main.py --file "data/BPI Challenge 2017.xes.gz"
+
+# Log sintetis pengujian 8 skenario edge cases
 python main.py --synthetic
 ```
 
@@ -117,17 +133,27 @@ python main.py --synthetic
 ```powershell
 python -m pytest -v
 ```
+Seluruh **36 pengujian unit dan integrasi** pada 5 berkas uji di [`tests/`](tests/) diverifikasi lulus 100% (`36 passed`).
 
 ---
 
-## 4. Petunjuk Penggunaan Singkat (Alur Demonstrasi Tahap 2 & Tahap 1)
+## 5. Petunjuk Penggunaan Singkat
 
-1. **Buka Aplikasi**: Jalankan `python main.py`.
-2. **Muat Dataset (Sepsis Cases atau BPIC17)**: Klik tombol **Ganti data ▾** pada bilah header lalu pilih **Muat Dataset Sepsis Cases (.xes.gz)**, **Muat Dataset BPIC17 (.xes.gz)**, atau **Impor Berkas XES...**.
-3. **Periksa Validasi & Overview (Tab `Data`)**:
-   - Periksa status `✓ Valid`, *chip* atribut (`Case ID`, `concept:name`, `timestamp`, `lifecycle`, `resource`, `org:group`), daftar atribut tambahan terdeteksi, distribusi aktivitas dan *lifecycle*, serta statistik durasi case dan histogram batas 45 hari.
-4. **Jalankan Process Discovery & Evaluasi Model (Tab `Process Discovery`)**:
-   - Pilih **Algoritma** (`Alpha Miner (Default)` atau `Inductive Miner` dengan `noise_threshold = 0,00`) lalu klik **Discovery dan Evaluasi** (atau **Jalankan Discovery** diikuti **Evaluasi Model**).
-   - Amati Petri net pada kanvas interaktif (gunakan `Zoom -`, `Zoom +`, `Fit`, `100%`, atau ekspor **PNG** / **SVG**), periksa status **Soundness** (`Sound` / `Not Sound` / `N/A`), keempat metrik kualitas (**Fitness**, **Precision**, **Generalization**, **Simplicity**), diagnostik, dan tombol **Ekspor Metrik CSV**.
-5. **Verifikasi Fitur Tahap 1 (Tab `Exercise 11.7`, `11.15 & 11.18`, `11.22`, & `Case Explorer`)**:
-   - Saat dataset BPIC17 dimuat, seluruh jawaban Exercise 11.7 A–E, 11.15, 11.18, 11.22, penelusuran `Case Explorer`, serta ekspor CSV/HTML tetap berfungsi penuh.
+1. **Buka & Muat Dataset**: Jalankan `python main.py`, lalu klik tombol **Ganti data ▾** pada header dan pilih **Impor Berkas XES (.xes / .xes.gz)...** untuk memilih berkas `.xes` / `.xes.gz` dari folder `data/` (atau jalankan langsung lewat flag `--sepsis` / `--file` / `--synthetic`).
+2. **Periksa Validasi & Overview (Tab `Data`)**: Amati badge `✓ Valid`, 5 kartu ringkasan, *chip* atribut (`Case ID`, `concept:name`, `timestamp`, `lifecycle`, `resource`, `org:group`), daftar atribut tambahan, distribusi aktivitas dan *lifecycle*, serta statistik durasi & histogram 45 hari.
+3. **Eksplorasi Peta Proses (Tab `Map`)**: Gunakan slider `Aktivitas` dan `Jalur`, ganti mode `Frekuensi` / `Performa`, klik node aktivitas untuk memfokuskan kasus, atau putar **▶ Animasi** aliran token.
+4. **Analisis & Penyaringan Kustom (Tab `Statistics`)**: Lihat grafik global (`Ringkasan`), tabel kelas aktivitas (`Aktivitas`), beban kerja (`Resource`), atau jalankan filter Bab 11 serta filter kustom `Activity Filter` / `Lifecycle Filter` di **`Filter & Kueri`**, lalu klik **`Terapkan ke Log Aktif`** bila ingin menyaring seluruh tab (termasuk `Discovery`) secara bertumpuk.
+5. **Telusuri Bukti Kasus & Ekspor (Tab `Cases` & Tombol `Ekspor`)**: Telusuri varian proses dan urutan event per kasus pada tampilan `Graph` atau `Table`, lalu gunakan modal **Ekspor** untuk menyimpan ringkasan CSV, paket 11 berkas CSV, atau laporan HTML analitis.
+6. **Jalankan Process Discovery & Evaluasi Model (Tab `Discovery`)**: Pilih algoritma (`Alpha Miner (Default)`, `Inductive Miner`, atau `Heuristics Miner`), atur parameter (`Noise threshold` / `Dependency threshold`) dan cakupan (`Seluruh log` / `Subset case`), lalu klik **`Discovery dan Evaluasi`**. Amati visualisasi Petri net (serta ekspor **PNG** / **SVG**), jumlah `Place`, `Visible transition`, `Silent transition (tau)`, `Arc`, status **Soundness**, keempat metrik kualitas (**Fitness**, **Precision**, **Generalization**, **Simplicity**), diagnostik, dan tombol **Ekspor Metrik CSV**.
+
+---
+
+## 6. Pratinjau Antarmuka
+
+| Tab `Data` (BPIC17 — 31.509 Case, 1.202.267 Event) | Tab `Map` (DFG Waterfall BPIC17) |
+| :---: | :---: |
+| ![Tab Data BPIC17](screenshots/bpic17/01_tab_data_bpic17.png) | ![Tab Map BPIC17](screenshots/bpic17/02_tab_map_dfg_bpic17.png) |
+
+| Tab `Discovery` — Inductive Miner (Sepsis Cases) | Tab `Discovery` — Heuristics Miner (Sepsis Cases) |
+| :---: | :---: |
+| ![Tab Discovery Inductive Sepsis](screenshots/sepsis/04_tab_discovery_inductive_sepsis.png) | ![Tab Discovery Heuristics Sepsis](screenshots/sepsis/05_tab_discovery_heuristics_sepsis.png) |
