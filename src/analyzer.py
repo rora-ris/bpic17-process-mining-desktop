@@ -1975,4 +1975,3 @@ def build_filtered_event_context(
             cid: d for cid, d in ctx.case_earliest_local_dates.items() if cid in keep_local_cids
         },
     )
-    )
