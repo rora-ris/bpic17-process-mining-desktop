@@ -97,6 +97,8 @@ from PySide6.QtWidgets import (
 
 from .analyzer import (
     AnimationTimelineData,
+    CASE_ATTR_NUMERIC_MODES,
+    CaseAttributeInfo,
     DfgResult,
     Exercise117Result,
     Exercise1115Result,
@@ -122,6 +124,7 @@ from .analyzer import (
     compute_timeline_stats,
     compute_variants_data,
     evaluate_custom_filter,
+    inspect_case_attributes,
     month_date_range,
 )
 from .core import (
@@ -5058,6 +5061,7 @@ class MainWindow(QMainWindow):
             ("Varian Tertentu (Variation)", "selected_variants"),
             ("Startpoint + Endpoint (AND)", "start_end"),
             ("Rentang Waktu Case (Timeframe)", "time_range"),
+            ("Case Attribute Filter", "case_attribute"),
         ):
             self.cmb_custom_rule.addItem(label_txt, rule_key)
         _setup_combo_box(self.cmb_custom_rule, min_width=240)
@@ -5200,6 +5204,50 @@ class MainWindow(QMainWindow):
         cf_l.addWidget(self.date_custom_to)
         self.date_custom_from.dateChanged.connect(self._on_time_dates_edited)
         self.date_custom_to.dateChanged.connect(self._on_time_dates_edited)
+
+        # Case Attribute Filter controls (numeric range/exact/comparisons & categorical text)
+        self._case_attr_infos: Dict[str, CaseAttributeInfo] = {}
+        self.cmb_case_attr = QComboBox()
+        _setup_combo_box(self.cmb_case_attr, min_width=190)
+        self.cmb_case_attr.currentIndexChanged.connect(self._on_case_attr_changed)
+        cf_l.addWidget(self.cmb_case_attr)
+
+        self.cmb_case_attr_mode = QComboBox()
+        _setup_combo_box(self.cmb_case_attr_mode, min_width=210)
+        self.cmb_case_attr_mode.currentIndexChanged.connect(self._on_case_attr_mode_changed)
+        cf_l.addWidget(self.cmb_case_attr_mode)
+
+        self.lbl_case_attr_min = QLabel("Min")
+        self.lbl_case_attr_min.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 13px;")
+        cf_l.addWidget(self.lbl_case_attr_min)
+
+        spin_css = (
+            f"background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid #CBD5E1; "
+            "border-radius: 6px; padding: 4px 8px;"
+        )
+        self.spn_case_attr_min = QDoubleSpinBox()
+        self.spn_case_attr_min.setRange(-1_000_000_000_000.0, 1_000_000_000_000.0)
+        self.spn_case_attr_min.setDecimals(2)
+        self.spn_case_attr_min.setSingleStep(1000.0)
+        self.spn_case_attr_min.setMinimumWidth(130)
+        self.spn_case_attr_min.setStyleSheet(spin_css)
+        cf_l.addWidget(self.spn_case_attr_min)
+
+        self.lbl_case_attr_max = QLabel("Sampai")
+        self.lbl_case_attr_max.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 13px;")
+        cf_l.addWidget(self.lbl_case_attr_max)
+
+        self.spn_case_attr_max = QDoubleSpinBox()
+        self.spn_case_attr_max.setRange(-1_000_000_000_000.0, 1_000_000_000_000.0)
+        self.spn_case_attr_max.setDecimals(2)
+        self.spn_case_attr_max.setSingleStep(1000.0)
+        self.spn_case_attr_max.setMinimumWidth(130)
+        self.spn_case_attr_max.setStyleSheet(spin_css)
+        cf_l.addWidget(self.spn_case_attr_max)
+
+        self.lbl_case_attr_empty = QLabel("Tidak ada atribut case numerik pada dataset ini.")
+        self.lbl_case_attr_empty.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; font-style: italic;")
+        cf_l.addWidget(self.lbl_case_attr_empty)
 
         self.chk_custom_complete = QCheckBox("Hanya complete")
         self.chk_custom_complete.setChecked(True)
@@ -5772,6 +5820,56 @@ class MainWindow(QMainWindow):
         _setup_combo_box(self.cmb_time_month, min_width=170)
         self.cmb_time_month.blockSignals(False)
 
+        self._populate_custom_filter_case_attributes()
+
+    def _populate_custom_filter_case_attributes(self) -> None:
+        """Populates the case attribute dropdown from the active log context."""
+        b = self.bundle
+        if not b:
+            return
+        prev_col = str(self.cmb_case_attr.currentData() or "")
+        infos = inspect_case_attributes(b.context)
+        self._case_attr_infos = {info.column_name: info for info in infos}
+
+        self.cmb_case_attr.blockSignals(True)
+        self.cmb_case_attr.clear()
+        for info in infos:
+            self.cmb_case_attr.addItem(info.display_name, info.column_name)
+        if prev_col and prev_col in self._case_attr_infos:
+            idx = self.cmb_case_attr.findData(prev_col)
+            if idx >= 0:
+                self.cmb_case_attr.setCurrentIndex(idx)
+        _setup_combo_box(self.cmb_case_attr, min_width=190)
+        self.cmb_case_attr.blockSignals(False)
+        self._on_case_attr_changed()
+
+    def _current_case_attr_info(self) -> Optional[CaseAttributeInfo]:
+        col = str(self.cmb_case_attr.currentData() or "")
+        return self._case_attr_infos.get(col)
+
+    def _on_case_attr_changed(self) -> None:
+        """Updates mode choices and default bounds when the selected case attribute changes."""
+        info = self._current_case_attr_info()
+        prev_mode = str(self.cmb_case_attr_mode.currentData() or "")
+        self.cmb_case_attr_mode.blockSignals(True)
+        self.cmb_case_attr_mode.clear()
+        if info is not None:
+            for k, lbl in CASE_ATTR_NUMERIC_MODES.items():
+                self.cmb_case_attr_mode.addItem(lbl, k)
+            self.spn_case_attr_min.setValue(info.min_value)
+            self.spn_case_attr_max.setValue(info.max_value)
+        idx = self.cmb_case_attr_mode.findData(prev_mode)
+        if idx >= 0:
+            self.cmb_case_attr_mode.setCurrentIndex(idx)
+        _setup_combo_box(self.cmb_case_attr_mode, min_width=210)
+        self.cmb_case_attr_mode.blockSignals(False)
+        self._on_case_attr_mode_changed()
+
+    def _on_case_attr_mode_changed(self) -> None:
+        """Syncs visibility of Case Attribute value widgets with the chosen mode."""
+        if str(self.cmb_custom_rule.currentData() or "") == "case_attribute":
+            self._on_custom_rule_changed()
+
     def _populate_activity_stats_activities(self, ctx: EventLogContext) -> None:
         """Makes the statistics selector match the active log or shown preview."""
         stats_current = self.cmb_activity_stats.currentText()
@@ -5928,6 +6026,10 @@ class MainWindow(QMainWindow):
         is_act_pat = r_type == "activity_pattern"
         is_lc = r_type == "lifecycle"
         is_time_range = r_type == "time_range"
+        is_case_attr = r_type == "case_attribute"
+        has_case_attrs = is_case_attr and (self._current_case_attr_info() is not None)
+        ca_mode = str(self.cmb_case_attr_mode.currentData() or "between") if has_case_attrs else ""
+        is_ca_between = has_case_attrs and ca_mode == "between"
 
         self.cmb_custom_act_a.setVisible(
             r_type in ("contains", "endpoint", "startpoint", "repeated_complete", "same_resource", "eventually_follows", "start_end")
@@ -5958,6 +6060,14 @@ class MainWindow(QMainWindow):
         self.date_custom_to.setVisible(is_time_range)
         self.cmb_time_mode.setVisible(is_time_range)
         self.cmb_time_month.setVisible(is_time_range)
+        self.cmb_case_attr.setVisible(has_case_attrs)
+        self.cmb_case_attr_mode.setVisible(has_case_attrs)
+        self.lbl_case_attr_min.setText("Min" if is_ca_between else "Nilai")
+        self.lbl_case_attr_min.setVisible(has_case_attrs)
+        self.spn_case_attr_min.setVisible(has_case_attrs)
+        self.lbl_case_attr_max.setVisible(is_ca_between)
+        self.spn_case_attr_max.setVisible(is_ca_between)
+        self.lbl_case_attr_empty.setVisible(is_case_attr and not has_case_attrs)
         self.chk_custom_complete.setVisible(r_type in ("contains", "repeated_complete", "same_resource"))
         self.custom_filter_bar.updateGeometry()
 
@@ -5986,11 +6096,16 @@ class MainWindow(QMainWindow):
                 start_date=self.date_custom_from.date().toString("yyyy-MM-dd"),
                 end_date=self.date_custom_to.date().toString("yyyy-MM-dd"),
                 time_mode=str(self.cmb_time_mode.currentData() or "started"),
+                case_attr_name=str(self.cmb_case_attr.currentData() or ""),
+                case_attr_mode=str(self.cmb_case_attr_mode.currentData() or "between"),
+                case_attr_min=float(self.spn_case_attr_min.value()),
+                case_attr_max=float(self.spn_case_attr_max.value()),
+                case_attr_value=float(self.spn_case_attr_min.value()),
             )
         except ValueError as exc:
             self._custom_filter_result = None
             self._render_filter_query_view()
-            QMessageBox.warning(self, "Rentang Tanggal Tidak Valid", str(exc))
+            QMessageBox.warning(self, "Parameter Filter Tidak Valid", str(exc))
             return
         flt = self._custom_filter_result
         if flt.filter_level == "event" and flt.event_mask is not None:
@@ -6098,6 +6213,8 @@ class MainWindow(QMainWindow):
             cases_with_events_before_range_count=pending.cases_with_events_before_range_count,
             range_start_date=pending.range_start_date,
             time_mode=pending.time_mode,
+            case_attr_name=pending.case_attr_name,
+            case_attr_summary=pending.case_attr_summary,
         )
 
     def _reset_active_log_filter(self) -> None:
@@ -6178,6 +6295,9 @@ class MainWindow(QMainWindow):
                     f"{flt.range_start_date} (tanggal lokal asli). Seluruh {fmt_int(flt.matched_event_count)} event "
                     f"dari case terpilih tetap dipertahankan."
                 )
+                self.lbl_q_subnote.setVisible(True)
+            elif flt.rule_type == "case_attribute" and flt.case_attr_summary:
+                self.lbl_q_subnote.setText(flt.case_attr_summary)
                 self.lbl_q_subnote.setVisible(True)
             df_src = flt.case_summary_df
             if not df_src.empty:

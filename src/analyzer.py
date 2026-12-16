@@ -818,6 +818,8 @@ class GenericFilterResult:
     cases_with_events_before_range_count: int = 0
     range_start_date: Optional[str] = None
     time_mode: Optional[str] = None
+    case_attr_name: str = ""
+    case_attr_summary: str = ""
 
     @property
     def matched_event_count(self) -> int:
@@ -863,6 +865,105 @@ TIME_FILTER_MODES: Dict[str, str] = {
     "contained": "Seluruh event case berada di antara",
     "intersecting": "Case aktif (beririsan) di antara",
 }
+
+CASE_ATTR_NUMERIC_MODES: Dict[str, str] = {
+    "between": "Rentang inklusif (Min <= x <= Maks)",
+    "exact": "Nilai tertentu (=)",
+    "gte": "Lebih besar atau sama dengan (>=)",
+    "lte": "Lebih kecil atau sama dengan (<=)",
+    "gt": "Lebih besar dari (>)",
+    "lt": "Lebih kecil dari (<)",
+}
+
+
+@dataclass(frozen=True)
+class CaseAttributeInfo:
+    """Metadata for one numeric case-level attribute (``case:*``) detected in the active log."""
+
+    column_name: str
+    display_name: str
+    non_null_cases: int
+    unique_count: int
+    min_value: float
+    max_value: float
+
+
+def _format_attr_number(val: float) -> str:
+    """Formats numeric attribute values cleanly (integers without .0, floats trimmed)."""
+    if pd.isna(val) or not np.isfinite(val):
+        return "-"
+    if float(val).is_integer():
+        return f"{int(round(val)):,}".replace(",", ".")
+    return f"{val:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def _get_case_attribute_series(ctx: EventLogContext, col_name: str) -> pd.Series:
+    """Extracts one attribute value per case, indexed by case ID string."""
+    df = ctx.df
+    if df.empty or col_name not in df.columns:
+        return pd.Series(dtype=object)
+    if ctx._case_slices is not None and len(ctx._case_slices) == len(ctx.case_summary_df):
+        cids = list(ctx._case_slices.keys())
+        first_pos = [sl[0] for sl in ctx._case_slices.values()]
+        s = df[col_name].iloc[first_pos].reset_index(drop=True)
+        s.index = pd.Index(cids, dtype=object)
+        return s
+    s = df.groupby("case:concept:name", sort=False)[col_name].first()
+    s.index = s.index.astype(str)
+    return s
+
+
+def inspect_case_attributes(ctx: EventLogContext) -> List[CaseAttributeInfo]:
+    """Detects numeric ``case:*`` attributes (excluding ``case:concept:name``) in the active log."""
+    df = ctx.df
+    if df.empty:
+        return []
+
+    attr_cols = sorted(
+        (c for c in df.columns if c.startswith("case:") and c != "case:concept:name" and df[c].notna().any()),
+        key=lambda c: c[5:].lower(),
+    )
+    results: List[CaseAttributeInfo] = []
+    for col in attr_cols:
+        series = _get_case_attribute_series(ctx, col)
+        non_null = series.dropna()
+        if non_null.empty:
+            continue
+        display_name = col[5:] if col.startswith("case:") else col
+
+        # Skip datetime/bool so timestamps are not converted into epoch integers.
+        is_dt = pd.api.types.is_datetime64_any_dtype(non_null)
+        is_bool = pd.api.types.is_bool_dtype(non_null)
+        if is_dt or is_bool:
+            continue
+
+        is_num_dtype = pd.api.types.is_numeric_dtype(non_null)
+        num_parsed: Optional[pd.Series] = None
+        if is_num_dtype:
+            num_parsed = pd.to_numeric(non_null, errors="coerce").dropna()
+        else:
+            str_vals = non_null.astype(str).str.strip()
+            str_vals = str_vals[str_vals != ""]
+            if not str_vals.empty:
+                cand = pd.to_numeric(str_vals, errors="coerce")
+                valid = cand.dropna()
+                if len(valid) > 0 and (len(valid) / len(str_vals)) >= 0.95:
+                    num_parsed = valid
+
+        if num_parsed is not None and not num_parsed.empty:
+            finite = num_parsed[np.isfinite(num_parsed.to_numpy(dtype=float))]
+            if not finite.empty:
+                results.append(
+                    CaseAttributeInfo(
+                        column_name=col,
+                        display_name=display_name,
+                        non_null_cases=int(len(finite)),
+                        unique_count=int(finite.nunique()),
+                        min_value=float(finite.min()),
+                        max_value=float(finite.max()),
+                    )
+                )
+    return results
 
 
 def _parse_date_range(start_date: Any, end_date: Any) -> Tuple[date, date]:
@@ -1274,6 +1375,11 @@ def evaluate_custom_filter(
     start_date: Optional[Any] = None,
     end_date: Optional[Any] = None,
     time_mode: str = "started",
+    case_attr_name: str = "",
+    case_attr_mode: str = "between",
+    case_attr_min: Optional[float] = None,
+    case_attr_max: Optional[float] = None,
+    case_attr_value: Optional[Any] = None,
 ) -> GenericFilterResult:
     """Evaluates generic interactive process filters (Disco-style Filters & Section 12).
 
@@ -1314,6 +1420,7 @@ def evaluate_custom_filter(
             "activity_pattern",
             "lifecycle",
             "time_range",
+            "case_attribute",
         )
     ):
         empty_cs = cs.iloc[0:0].copy()
@@ -1342,6 +1449,8 @@ def evaluate_custom_filter(
     range_start_date: Optional[str] = None
     range_end_date: Optional[str] = None
     time_mode_used: Optional[str] = None
+    case_attr_used: str = ""
+    case_attr_summary: str = ""
 
     if rule_type == "contains":
         sub = df[df[act_col] == activity_a]
@@ -1711,6 +1820,95 @@ def evaluate_custom_filter(
             notes_map[cid] = vr.case_variant_map[cid]
         rule_desc = f"Variation Filter: {len(selected)} varian yang dipilih pada subset aktif."
 
+    elif rule_type == "case_attribute":
+        raw_attr = (case_attr_name or "").strip()
+        if not raw_attr:
+            raise ValueError("Pilih atribut case numerik terlebih dahulu.")
+        if raw_attr in df.columns:
+            col_name = raw_attr
+        elif f"case:{raw_attr}" in df.columns:
+            col_name = f"case:{raw_attr}"
+        else:
+            raise ValueError(f"Atribut case '{raw_attr}' tidak ditemukan pada dataset aktif.")
+
+        display_name = col_name[5:] if col_name.startswith("case:") else col_name
+        case_attr_used = col_name
+        mode = (case_attr_mode or "between").strip().lower()
+        if mode not in CASE_ATTR_NUMERIC_MODES:
+            raise ValueError(f"Mode filter atribut case tidak dikenal: {case_attr_mode}")
+
+        series = _get_case_attribute_series(ctx, col_name)
+        if pd.api.types.is_datetime64_any_dtype(series):
+            raise ValueError(f"Atribut '{display_name}' bertipe tanggal dan tidak mendukung filter numerik.")
+        num_series = pd.to_numeric(series, errors="coerce")
+        valid_mask = num_series.notna() & np.isfinite(num_series.to_numpy(dtype=float))
+        if not valid_mask.any():
+            raise ValueError(f"Atribut '{display_name}' tidak memiliki nilai numerik yang valid.")
+        invalid_count = int((~valid_mask).sum())
+
+        if mode == "between":
+            if case_attr_min is None or case_attr_max is None:
+                raise ValueError("Nilai minimum dan maksimum wajib diisi untuk mode rentang.")
+            lo = float(case_attr_min)
+            hi = float(case_attr_max)
+            if not (np.isfinite(lo) and np.isfinite(hi)):
+                raise ValueError("Nilai minimum dan maksimum harus berupa angka valid.")
+            if hi < lo:
+                raise ValueError("Nilai maksimum tidak boleh lebih kecil daripada nilai minimum.")
+            cond_mask = valid_mask & (num_series >= lo) & (num_series <= hi)
+            cond_txt = f"antara {_format_attr_number(lo)} dan {_format_attr_number(hi)} (inklusif)"
+        else:
+            raw_target = case_attr_value if (case_attr_value is not None and str(case_attr_value).strip() != "") else case_attr_min
+            if raw_target is None or str(raw_target).strip() == "":
+                raise ValueError("Masukkan nilai angka target terlebih dahulu.")
+            try:
+                target_val = float(raw_target)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Nilai '{raw_target}' bukan angka yang valid.") from exc
+            if not np.isfinite(target_val):
+                raise ValueError(f"Nilai '{raw_target}' bukan angka yang valid.")
+
+            if mode == "exact":
+                cond_mask = valid_mask & pd.Series(
+                    np.isclose(num_series.fillna(np.nan).to_numpy(dtype=float), target_val, rtol=0.0, atol=1e-9, equal_nan=False),
+                    index=num_series.index,
+                )
+                cond_txt = f"= {_format_attr_number(target_val)}"
+            elif mode == "gte":
+                cond_mask = valid_mask & (num_series >= target_val)
+                cond_txt = f">= {_format_attr_number(target_val)}"
+            elif mode == "lte":
+                cond_mask = valid_mask & (num_series <= target_val)
+                cond_txt = f"<= {_format_attr_number(target_val)}"
+            elif mode == "gt":
+                cond_mask = valid_mask & (num_series > target_val)
+                cond_txt = f"> {_format_attr_number(target_val)}"
+            else:  # lt
+                cond_mask = valid_mask & (num_series < target_val)
+                cond_txt = f"< {_format_attr_number(target_val)}"
+
+        matched_series = num_series[cond_mask]
+        matched_ids = matched_series.index.astype(str).tolist()
+        notes_map = {
+            str(cid): f"{display_name} = {_format_attr_number(float(val))}"
+            for cid, val in matched_series.items()
+        }
+        if not matched_series.empty:
+            extra_na = f" • {invalid_count} case tanpa nilai numerik valid diabaikan." if invalid_count else ""
+            case_attr_summary = (
+                f"Statistik {display_name} pada hasil filter: "
+                f"min {_format_attr_number(float(matched_series.min()))}, "
+                f"maks {_format_attr_number(float(matched_series.max()))}, "
+                f"rata-rata {_format_attr_number(float(matched_series.mean()))}, "
+                f"median {_format_attr_number(float(matched_series.median()))}.{extra_na}"
+            )
+        else:
+            case_attr_summary = f"Tidak ada case yang memenuhi {display_name} {cond_txt}."
+        rule_desc = (
+            f"Case Attribute Filter: {display_name} {cond_txt}. "
+            "Seluruh event dari case terpilih dipertahankan."
+        )
+
     if matched_ids:
         matched_cs = cs.reindex(matched_ids).reset_index(drop=True)
         matched_cs["case_id"] = [str(x) for x in matched_ids]
@@ -1738,7 +1936,7 @@ def evaluate_custom_filter(
         matching_percentage=pct,
         mean_duration_days=mean_dur,
         case_summary_df=matched_cs,
-        highlight_activity_a="" if rule_type == "time_range" else activity_a,
+        highlight_activity_a="" if rule_type in ("time_range", "case_attribute") else activity_a,
         highlight_activity_b=activity_b or "",
         filter_level=filter_level,
         matching_event_count=matching_event_count,
@@ -1752,6 +1950,8 @@ def evaluate_custom_filter(
         cases_with_events_before_range_count=cases_with_events_before_range_count,
         range_start_date=range_start_date,
         time_mode=time_mode_used,
+        case_attr_name=case_attr_used,
+        case_attr_summary=case_attr_summary,
     )
 
 
