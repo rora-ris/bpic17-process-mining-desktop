@@ -814,6 +814,37 @@ class GenericFilterResult:
     event_mask: Optional[np.ndarray] = None
 
 
+@dataclass(frozen=True)
+class ActivityCaseStats:
+    """Case-level presence statistics for one activity in the active subset."""
+
+    activity: str
+    total_cases: int
+    matching_cases: int
+    percentage: float
+
+
+def compute_activity_case_stats(ctx: EventLogContext, activity: str) -> ActivityCaseStats:
+    """Returns how many *unique cases* in ``ctx`` contain ``activity``.
+
+    This intentionally counts every lifecycle value: it is a presence statistic,
+    not an event/lifecycle filter.  The denominator is always the active case
+    subset, so it remains meaningful after stackable filters are applied.
+    """
+    total_cases = int(len(ctx.case_summary_df))
+    if total_cases == 0 or not activity:
+        return ActivityCaseStats(activity=str(activity), total_cases=total_cases, matching_cases=0, percentage=0.0)
+    matching_cases = int(
+        ctx.df.loc[ctx.df["concept:name"].astype(str) == str(activity), "case:concept:name"].nunique()
+    )
+    return ActivityCaseStats(
+        activity=str(activity),
+        total_cases=total_cases,
+        matching_cases=matching_cases,
+        percentage=(matching_cases / total_cases * 100.0) if total_cases else 0.0,
+    )
+
+
 def compute_dfg_data(ctx: EventLogContext) -> DfgResult:
     """Computes a simple Directly-Follows Graph (nodes, edges, frequencies, mean duration)."""
     df = ctx.df
@@ -966,7 +997,10 @@ def compute_variants_data(ctx: EventLogContext) -> VariantsResult:
             sig_to_cases.setdefault(seq_bytes, []).append(cid)
             case_sig_pairs.append((cid, seq_bytes))
 
-    # Sort unique variants by frequency desc, then sample case_id for determinism
+    # Sort case IDs and variants by frequency desc + case ID for deterministic ties.
+    # A variant frequency is the number of cases, never its number of events.
+    for cids_list in sig_to_cases.values():
+        cids_list.sort()
     sorted_sigs = sorted(sig_to_cases.items(), key=lambda kv: (-len(kv[1]), kv[1][0]))
     dur_map = cs["duration_days"].to_dict()
     ev_map = cs["event_count"].to_dict()
@@ -1187,12 +1221,15 @@ def evaluate_custom_filter(
     case_sensitive: bool = False,
     lifecycle_values: Optional[List[str]] = None,
     filter_scope: str = "keep_events",
+    selected_variants: Optional[List[str]] = None,
 ) -> GenericFilterResult:
     """Evaluates generic interactive process filters (Disco-style Filters & Section 12).
 
     Supported rule_type:
       - "contains": Case contains activity_a at least once.
+      - "startpoint": First event in trace equals activity_a.
       - "endpoint": Last event in trace equals activity_a.
+      - "start_end": First event equals activity_a AND last event equals activity_b.
       - "repeated_complete": activity_a occurs >= min_count times (optionally complete-only).
       - "same_resource": activity_a occurs >= min_count times by the SAME valid org:resource.
       - "eventually_follows": activity_a precedes activity_b at trace position i < j.
@@ -1200,6 +1237,7 @@ def evaluate_custom_filter(
       - "top_variants": Cases belonging to top min_count most frequent variants.
       - "activity_pattern": Custom string/regex activity filter (starts_with, contains, ends_with, exact, regex).
       - "lifecycle": Filter by one or more dataset lifecycle:transition values.
+      - "selected_variants": Cases belonging to one or more named variants.
     """
     df = ctx.df
     cs = ctx.case_summary_df
@@ -1210,7 +1248,13 @@ def evaluate_custom_filter(
 
     if total_cases == 0 or (
         not activity_a
-        and rule_type not in ("performance", "top_variants", "activity_pattern", "lifecycle")
+        and rule_type not in (
+            "performance",
+            "top_variants",
+            "selected_variants",
+            "activity_pattern",
+            "lifecycle",
+        )
     ):
         empty_cs = cs.iloc[0:0].copy()
         empty_cs["detail_note"] = []
@@ -1244,11 +1288,24 @@ def evaluate_custom_filter(
         lc_txt = " (status complete)" if (complete_only and ctx.report.has_lifecycle) else " (semua lifecycle)"
         rule_desc = f"Contains Filter: Case memuat aktivitas '{activity_a}'{lc_txt}."
 
+    elif rule_type == "startpoint":
+        matched_mask = cs["first_activity"].astype(str) == activity_a
+        matched_ids = cs.index[matched_mask].astype(str).tolist()
+        notes_map = {cid: f"Event awal: {activity_a}" for cid in matched_ids}
+        rule_desc = f"Startpoint Filter: Event PERTAMA pada trace adalah '{activity_a}'."
+
     elif rule_type == "endpoint":
         matched_mask = cs["last_activity"].astype(str) == activity_a
         matched_ids = cs.index[matched_mask].astype(str).tolist()
         notes_map = {cid: f"Event akhir: {activity_a}" for cid in matched_ids}
         rule_desc = f"Endpoint Filter: Event TERAKHIR pada trace adalah '{activity_a}'."
+
+    elif rule_type == "start_end":
+        act_b = activity_b or ""
+        matched_mask = (cs["first_activity"].astype(str) == activity_a) & (cs["last_activity"].astype(str) == act_b)
+        matched_ids = cs.index[matched_mask].astype(str).tolist()
+        notes_map = {cid: f"Awal: {activity_a}; akhir: {act_b}" for cid in matched_ids}
+        rule_desc = f"Startpoint + Endpoint Filter (AND): awal '{activity_a}' dan akhir '{act_b}'."
 
     elif rule_type == "repeated_complete":
         sub = df[df[act_col] == activity_a]
@@ -1324,7 +1381,7 @@ def evaluate_custom_filter(
         for cid in matched_ids:
             notes_map[cid] = vr.case_variant_map[cid]
         rule_desc = (
-            f"Variation Filter: Top {k_top} varian proses teratas ({len(top_names)} varian unik)."
+            f"Variation Filter: Top {k_top} varian proses teratas ({len(top_names)} varian unik), dihitung dari case pada subset aktif."
         )
 
     elif rule_type == "activity_pattern":
@@ -1541,6 +1598,14 @@ def evaluate_custom_filter(
             scope_lbl = "Simpan event cocok"
 
         rule_desc = f"Lifecycle Filter ({scope_lbl}): lifecycle:transition ∈ [{lc_joined}]."
+
+    elif rule_type == "selected_variants":
+        selected = {str(name) for name in (selected_variants or []) if str(name)}
+        vr = variants_res or compute_variants_data(ctx)
+        matched_ids = [cid for cid, vname in vr.case_variant_map.items() if vname in selected]
+        for cid in matched_ids:
+            notes_map[cid] = vr.case_variant_map[cid]
+        rule_desc = f"Variation Filter: {len(selected)} varian yang dipilih pada subset aktif."
 
     if matched_ids:
         matched_cs = cs.reindex(matched_ids).reset_index(drop=True)

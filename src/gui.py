@@ -112,6 +112,7 @@ from .analyzer import (
     analyze_overview,
     build_filtered_context,
     build_filtered_event_context,
+    compute_activity_case_stats,
     compute_dfg_animation_tokens,
     compute_dfg_data,
     compute_resource_stats,
@@ -3309,6 +3310,11 @@ class MainWindow(QMainWindow):
         self.case_detail_mode: str = "graph"
         self._custom_filter_result: Optional[GenericFilterResult] = None
         self.lifecycle_checkboxes: Dict[str, QCheckBox] = {}
+        self._pending_applied_filter: Optional[GenericFilterResult] = None
+        self._preferred_query_case_id: Optional[str] = None
+        # The activity-statistics control follows either the active log or the
+        # currently displayed filter preview, never a stale earlier context.
+        self._activity_stats_context: Optional[EventLogContext] = None
 
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(45)
@@ -5034,31 +5040,41 @@ class MainWindow(QMainWindow):
         cf_l = FlowLayout(cf_top_widget, margin=0, h_spacing=10, v_spacing=8)
 
         self.cmb_custom_rule = QComboBox()
-        self.cmb_custom_rule.addItems([
-            "Contains Activity",
-            "Endpoint Activity (Akhir Trace)",
-            "Repeated Activity (>= N kali)",
-            "Same Resource (>= N kali)",
-            "Eventually Follows (A -> B)",
-            "Performance (Durasi Hari)",
-            "Top Varian (Variation)",
-            "Activity Filter (Custom String)",
-            "Lifecycle Filter",
-        ])
+        for label_txt, rule_key in (
+            ("Contains Activity", "contains"),
+            ("Endpoint Activity (Akhir Trace)", "endpoint"),
+            ("Repeated Activity (>= N kali)", "repeated_complete"),
+            ("Same Resource (>= N kali)", "same_resource"),
+            ("Eventually Follows (A -> B)", "eventually_follows"),
+            ("Performance (Durasi Hari)", "performance"),
+            ("Top Varian (Variation)", "top_variants"),
+            ("Activity Filter (Custom String)", "activity_pattern"),
+            ("Lifecycle Filter", "lifecycle"),
+            ("Startpoint Activity (Awal Trace)", "startpoint"),
+            ("Varian Tertentu (Variation)", "selected_variants"),
+            ("Startpoint + Endpoint (AND)", "start_end"),
+        ):
+            self.cmb_custom_rule.addItem(label_txt, rule_key)
         _setup_combo_box(self.cmb_custom_rule, min_width=240)
         self.cmb_custom_rule.currentIndexChanged.connect(self._on_custom_rule_changed)
         cf_l.addWidget(self.cmb_custom_rule)
 
         self.cmb_custom_act_a = QComboBox()
         _setup_combo_box(self.cmb_custom_act_a, min_width=190)
+        self.lbl_startpoint = QLabel("Awal (Startpoint)")
+        self.lbl_startpoint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; font-weight: 600;")
+        cf_l.addWidget(self.lbl_startpoint)
         cf_l.addWidget(self.cmb_custom_act_a)
 
         self.lbl_custom_arrow = QLabel("->")
-        self.lbl_custom_arrow.setStyleSheet(f"color: {TEXT_MUTED}; font-weight: 700;")
+        self.lbl_custom_arrow.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 12px; font-weight: 700;")
         cf_l.addWidget(self.lbl_custom_arrow)
 
         self.cmb_custom_act_b = QComboBox()
         _setup_combo_box(self.cmb_custom_act_b, min_width=190)
+        self.lbl_endpoint = QLabel("Akhir (Endpoint)")
+        self.lbl_endpoint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; font-weight: 600;")
+        cf_l.addWidget(self.lbl_endpoint)
         cf_l.addWidget(self.cmb_custom_act_b)
 
         self.cmb_act_match_mode = QComboBox()
@@ -5087,6 +5103,11 @@ class MainWindow(QMainWindow):
         self.cmb_filter_scope.addItem("Simpan case yang memuat", "keep_cases")
         _setup_combo_box(self.cmb_filter_scope, min_width=195)
         cf_l.addWidget(self.cmb_filter_scope)
+
+        self.cmb_custom_variant = QComboBox()
+        _setup_combo_box(self.cmb_custom_variant, min_width=190)
+        self.cmb_custom_variant.currentIndexChanged.connect(self._render_activity_case_stats)
+        cf_l.addWidget(self.cmb_custom_variant)
 
         self.spn_custom_min = QSpinBox()
         self.spn_custom_min.setRange(1, 500)
@@ -5185,6 +5206,30 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(self.custom_filter_bar)
 
+        activity_stats_box = QVBoxLayout()
+        activity_stats_box.setSpacing(2)
+        activity_stats_row = QHBoxLayout()
+        activity_stats_row.setContentsMargins(4, 0, 4, 0)
+        activity_stats_row.addWidget(QLabel("Statistik case aktivitas:"))
+        self.cmb_activity_stats = QComboBox()
+        _setup_combo_box(self.cmb_activity_stats, min_width=220)
+        self.cmb_activity_stats.currentIndexChanged.connect(self._render_activity_case_stats)
+        activity_stats_row.addWidget(self.cmb_activity_stats)
+        activity_stats_row.addStretch(1)
+        activity_stats_box.addLayout(activity_stats_row)
+
+        self.lbl_activity_subset_hint = QLabel("Aktivitas tersedia pada subset aktif.")
+        self.lbl_activity_subset_hint.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: 12px; padding: 0 4px;"
+        )
+        activity_stats_box.addWidget(self.lbl_activity_subset_hint)
+        self.lbl_activity_case_stats = QLabel("Pilih aktivitas untuk melihat statistik case pada subset aktif.")
+        self.lbl_activity_case_stats.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: 12px; padding: 2px 4px;"
+        )
+        activity_stats_box.addWidget(self.lbl_activity_case_stats)
+        layout.addLayout(activity_stats_box)
+
         ans_card = QFrame()
         ans_card.setObjectName("QueryAnswerCard")
         ans_card.setStyleSheet(
@@ -5244,6 +5289,11 @@ class MainWindow(QMainWindow):
         self.table_query_cases.horizontalHeader().setStretchLastSection(True)
         self.table_query_cases.verticalHeader().setVisible(False)
         self.table_query_cases.setSelectionBehavior(QAbstractItemView.SelectRows)
+        # Match the other Statistics pages: only the QTableView scrolls.
+        # The compact minimum keeps evidence and actions visible in short windows.
+        self.table_query_cases.setMinimumHeight(120)
+        self.table_query_cases.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.table_query_cases.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.table_query_cases.clicked.connect(
             lambda idx: self._on_tab_table_clicked(idx, "_raw_ids_query", self.strip_query, self.selected_query_code)
         )
@@ -5373,8 +5423,10 @@ class MainWindow(QMainWindow):
         self._render_stats_resource_table()
         self._populate_custom_filter_activities()
         self._populate_custom_filter_lifecycles()
-        self._custom_filter_result = None
-        self._run_custom_filter()
+        if self._custom_filter_result is None:
+            self._run_custom_filter()
+        else:
+            self._render_filter_query_view()
 
     def _render_stats_chart(self) -> None:
         b = self.bundle
@@ -5621,10 +5673,41 @@ class MainWindow(QMainWindow):
                 cmb.setCurrentText(curr)
             _setup_combo_box(cmb, min_width=190)
             cmb.blockSignals(False)
-        if "O_Cancelled" in acts and not self.cmb_custom_act_a.currentText():
-            self.cmb_custom_act_a.setCurrentText("O_Cancelled")
-        if "O_Accepted" in acts:
-            self.cmb_custom_act_b.setCurrentText("O_Accepted")
+
+        self._populate_activity_stats_activities(self._activity_stats_context or b.context)
+
+        variant_current = self.cmb_custom_variant.currentText()
+        variants = b.variants.variants_df["variant_name"].astype(str).tolist() if b.variants else []
+        self.cmb_custom_variant.blockSignals(True)
+        self.cmb_custom_variant.clear()
+        self.cmb_custom_variant.addItems(variants)
+        if variant_current in variants:
+            self.cmb_custom_variant.setCurrentText(variant_current)
+        self.cmb_custom_variant.blockSignals(False)
+
+    def _populate_activity_stats_activities(self, ctx: EventLogContext) -> None:
+        """Makes the statistics selector match the active log or shown preview."""
+        stats_current = self.cmb_activity_stats.currentText()
+        acts = ctx.activity_freq_df["activity"].astype(str).tolist()
+        self.cmb_activity_stats.blockSignals(True)
+        self.cmb_activity_stats.clear()
+        self.cmb_activity_stats.addItems(acts)
+        if stats_current in acts:
+            self.cmb_activity_stats.setCurrentText(stats_current)
+        self.cmb_activity_stats.blockSignals(False)
+        self._render_activity_case_stats()
+
+    def _render_activity_case_stats(self, *_args: Any) -> None:
+        """Shows distinct-case activity presence against the active subset."""
+        b = self.bundle
+        if not b or not hasattr(self, "cmb_activity_stats"):
+            return
+        stats_ctx = self._activity_stats_context or b.context
+        stats = compute_activity_case_stats(stats_ctx, self.cmb_activity_stats.currentText())
+        self.lbl_activity_case_stats.setText(
+            f"{fmt_int(stats.matching_cases)} dari {fmt_int(stats.total_cases)} case "
+            f"memuat '{stats.activity}' ({fmt_num(stats.percentage, self.f02_precision)}%)."
+        )
 
     def _populate_custom_filter_lifecycles(self) -> None:
         b = self.bundle
@@ -5683,15 +5766,23 @@ class MainWindow(QMainWindow):
         return [lc_key for lc_key, cb in self.lifecycle_checkboxes.items() if cb.isChecked()]
 
     def _on_custom_rule_changed(self) -> None:
-        idx = self.cmb_custom_rule.currentIndex()
-        is_seq = idx == 4
-        is_perf = idx == 5
-        is_var = idx == 6
-        is_rep = idx in (2, 3, 6)
-        is_act_pat = idx == 7
-        is_lc = idx == 8
-        self.cmb_custom_act_a.setVisible(idx in (0, 1, 2, 3, 4))
+        r_type = str(self.cmb_custom_rule.currentData() or "contains")
+        is_seq = r_type in ("eventually_follows", "start_end")
+        is_start_end = r_type == "start_end"
+        is_perf = r_type == "performance"
+        is_top_var = r_type == "top_variants"
+        is_selected_var = r_type == "selected_variants"
+        is_rep = r_type in ("repeated_complete", "same_resource", "top_variants")
+        is_act_pat = r_type == "activity_pattern"
+        is_lc = r_type == "lifecycle"
+
+        self.cmb_custom_act_a.setVisible(
+            r_type in ("contains", "endpoint", "startpoint", "repeated_complete", "same_resource", "eventually_follows", "start_end")
+        )
+        self.lbl_startpoint.setVisible(is_start_end)
         self.lbl_custom_arrow.setVisible(is_seq)
+        self.lbl_custom_arrow.setText("->" if r_type == "eventually_follows" else "DAN")
+        self.lbl_endpoint.setVisible(is_start_end)
         self.cmb_custom_act_b.setVisible(is_seq)
         self.cmb_act_match_mode.setVisible(is_act_pat)
         self.txt_custom_act_pattern.setVisible(is_act_pat)
@@ -5699,7 +5790,8 @@ class MainWindow(QMainWindow):
         self.cmb_filter_scope.setVisible(is_act_pat or is_lc)
         self.lifecycle_selector_box.setVisible(is_lc)
         self.spn_custom_min.setVisible(is_rep)
-        if is_var:
+        self.cmb_custom_variant.setVisible(is_selected_var)
+        if is_top_var:
             self.spn_custom_min.setPrefix("Top ")
             self.spn_custom_min.setSuffix(" varian")
         else:
@@ -5707,20 +5799,14 @@ class MainWindow(QMainWindow):
             self.spn_custom_min.setSuffix("x")
         self.spn_perf_min.setVisible(is_perf)
         self.spn_perf_max.setVisible(is_perf)
-        self.chk_custom_complete.setVisible(idx in (0, 2, 3))
+        self.chk_custom_complete.setVisible(r_type in ("contains", "repeated_complete", "same_resource"))
         self.custom_filter_bar.updateGeometry()
 
     def _run_custom_filter(self) -> None:
         b = self.bundle
         if not b:
             return
-        rule_keys = [
-            "contains", "endpoint", "repeated_complete", "same_resource",
-            "eventually_follows", "performance", "top_variants",
-            "activity_pattern", "lifecycle",
-        ]
-        idx = self.cmb_custom_rule.currentIndex()
-        r_type = rule_keys[idx] if 0 <= idx < len(rule_keys) else "contains"
+        r_type = str(self.cmb_custom_rule.currentData() or "contains")
         self._custom_filter_result = evaluate_custom_filter(
             b.context,
             rule_type=r_type,
@@ -5736,7 +5822,15 @@ class MainWindow(QMainWindow):
             case_sensitive=self.chk_act_case_sensitive.isChecked(),
             lifecycle_values=self._get_selected_lifecycles(),
             filter_scope=str(self.cmb_filter_scope.currentData() or "keep_events"),
+            selected_variants=[self.cmb_custom_variant.currentText()],
         )
+        flt = self._custom_filter_result
+        if flt.filter_level == "event" and flt.event_mask is not None:
+            self._activity_stats_context = build_filtered_event_context(b.context, flt.event_mask)
+        else:
+            cids = flt.case_summary_df["case_id"].astype(str).tolist() if not flt.case_summary_df.empty else []
+            self._activity_stats_context = build_filtered_context(b.context, cids)
+        self._populate_activity_stats_activities(self._activity_stats_context)
         self._render_filter_query_view()
 
     def _apply_current_query_to_active_log(self) -> None:
@@ -5773,6 +5867,15 @@ class MainWindow(QMainWindow):
     def _apply_case_subset_filter(self, case_ids: List[str], desc: str) -> None:
         if not self.bundle or not case_ids:
             return
+        # Preserve the preview description/notes while the active subset is
+        # rebuilt asynchronously.  The returned context becomes the data source
+        # for the table and trace evidence after loading completes.
+        self._pending_applied_filter = self._custom_filter_result
+        selected_row = self.table_query_cases.currentIndex().row()
+        raw_ids = getattr(self, "_raw_ids_query", [])
+        self._preferred_query_case_id = (
+            str(raw_ids[selected_row]) if 0 <= selected_row < len(raw_ids) else None
+        )
         filtered_ctx = build_filtered_context(self.bundle.context, case_ids, label=desc)
         self._active_filter_steps.append(desc)
         self._is_filtered_run = True
@@ -5784,12 +5887,41 @@ class MainWindow(QMainWindow):
             keep_original_bundle=True,
         )
 
+    def _restore_applied_filter_presentation(self, ctx: EventLogContext) -> Optional[GenericFilterResult]:
+        """Rebinds a pending preview to its newly loaded active context."""
+        pending = self._pending_applied_filter
+        self._pending_applied_filter = None
+        if pending is None:
+            return None
+
+        detail_notes: Dict[str, str] = {}
+        if not pending.case_summary_df.empty and "detail_note" in pending.case_summary_df.columns:
+            detail_notes = (
+                pending.case_summary_df.set_index("case_id")["detail_note"].astype(str).to_dict()
+            )
+        active_cases = ctx.case_summary_df.reset_index(drop=True).copy()
+        active_cases["detail_note"] = active_cases["case_id"].astype(str).map(detail_notes).fillna("â€”")
+        active_count = int(len(active_cases))
+        return GenericFilterResult(
+            rule_type=pending.rule_type,
+            rule_description=pending.rule_description,
+            matching_case_count=active_count,
+            total_cases_denominator=pending.total_cases_denominator,
+            matching_percentage=pending.matching_percentage,
+            mean_duration_days=float(active_cases["duration_days"].mean()) if active_count else 0.0,
+            case_summary_df=active_cases,
+            highlight_activity_a=pending.highlight_activity_a,
+            highlight_activity_b=pending.highlight_activity_b,
+        )
+
     def _reset_active_log_filter(self) -> None:
         if self._original_bundle is None:
             return
         self._is_filtered_run = False
         self.active_filter_desc = ""
         self._active_filter_steps = []
+        self._pending_applied_filter = None
+        self._preferred_query_case_id = None
         self.filter_banner.setVisible(False)
         self._reset_discovery_state("Kembali ke log penuh. Jalankan Process Discovery jika diperlukan.")
         self._on_analysis_finished(self._original_bundle)
@@ -5870,8 +6002,11 @@ class MainWindow(QMainWindow):
         self.table_query_cases.setColumnWidth(1, 180)
 
         if raw_ids:
-            self.table_query_cases.selectRow(0)
-            self._update_evidence_strip(self.strip_query, raw_ids[0], code)
+            selected_id = self._preferred_query_case_id
+            row = raw_ids.index(selected_id) if selected_id in raw_ids else 0
+            self.table_query_cases.selectRow(row)
+            self._update_evidence_strip(self.strip_query, raw_ids[row], code)
+            self._preferred_query_case_id = None
         else:
             self.strip_query.set_trace("", [], [])
 
@@ -6851,6 +6986,7 @@ class MainWindow(QMainWindow):
         self.lbl_load_time.setText(msg)
 
     def _on_analysis_failed(self, err_msg: str) -> None:
+        self._pending_applied_filter = None
         self._reset_discovery_state("Gagal memuat berkas XES.")
         self.btn_ganti_data.setEnabled(True)
         self.btn_ekspor.setEnabled(self.bundle is not None)
@@ -6997,7 +7133,8 @@ class MainWindow(QMainWindow):
             self.slider_map_acts.blockSignals(False)
             self.slider_map_paths.blockSignals(False)
             self.slider_map_zoom.blockSignals(False)
-        self._custom_filter_result = None
+        self._custom_filter_result = self._restore_applied_filter_presentation(bundle.context)
+        self._activity_stats_context = bundle.context
         self.selected_variant_filter = None
 
         # Refresh all precision-dependent numbers across Data, Map, Statistics, Cases
