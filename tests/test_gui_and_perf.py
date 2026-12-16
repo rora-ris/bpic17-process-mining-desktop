@@ -301,8 +301,29 @@ def test_gui_mainwindow_integration_and_export(tmp_path):
         win._run_custom_filter()
         assert win.table_query_cases.model().rowCount() == 1
 
+        # Custom Filter: Startpoint Activity (A_Create Application == all 10 cases)
+        win.cmb_custom_rule.setCurrentIndex(win.cmb_custom_rule.findData("startpoint"))
+        win.cmb_custom_act_a.setCurrentText("A_Create Application")
+        win._run_custom_filter()
+        assert win.table_query_cases.model().rowCount() == 10
+
+        # Custom Filter: Startpoint + Endpoint AND (A_Create Application -> O_Cancelled == 2 cases)
+        win.cmb_custom_rule.setCurrentIndex(win.cmb_custom_rule.findData("start_end"))
+        assert not win.lbl_startpoint.isHidden() and not win.lbl_endpoint.isHidden()
+        win.cmb_custom_act_a.setCurrentText("A_Create Application")
+        win.cmb_custom_act_b.setCurrentText("O_Cancelled")
+        win._run_custom_filter()
+        assert win.table_query_cases.model().rowCount() == 2
+        assert "memuat" in win.lbl_activity_case_stats.text()
+
+        # Custom Filter: Selected Variant
+        win.cmb_custom_rule.setCurrentIndex(win.cmb_custom_rule.findData("selected_variants"))
+        assert not win.cmb_custom_variant.isHidden()
+        win._run_custom_filter()
+        assert win.table_query_cases.model().rowCount() >= 1
+
         # Custom Filter: Flexible timeframe filter uses local XES dates and reports later events
-        win.cmb_custom_rule.setCurrentIndex(7)
+        win.cmb_custom_rule.setCurrentIndex(win.cmb_custom_rule.findData("time_range"))
         assert not win.date_custom_from.isHidden()
         assert not win.cmb_time_mode.isHidden()
         assert not win.cmb_time_month.isHidden()

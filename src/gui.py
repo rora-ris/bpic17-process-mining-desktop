@@ -5743,17 +5743,49 @@ class MainWindow(QMainWindow):
         self.cmb_custom_variant.addItems(variants)
         if variant_current in variants:
             self.cmb_custom_variant.setCurrentText(variant_current)
+        _setup_combo_box(self.cmb_custom_variant, min_width=190)
         self.cmb_custom_variant.blockSignals(False)
+
+        tf = b.context.get_case_local_date_frame()
+        month_names = (
+            "", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+            "Juli", "Agustus", "September", "Oktober", "November", "Desember",
+        )
+        self.cmb_time_month.blockSignals(True)
+        self.cmb_time_month.clear()
+        self.cmb_time_month.addItem("Rentang kustom", None)
+        if not tf.empty:
+            min_date = tf["earliest_date"].min().date()
+            max_date = tf["latest_date"].max().date()
+            ym_pairs = sorted(
+                {(d.year, d.month) for d in tf["start_date"]}
+                | {(d.year, d.month) for d in tf["latest_date"]}
+            )
+            for yr, mo in ym_pairs:
+                self.cmb_time_month.addItem(f"{month_names[mo]} {yr}", f"{yr:04d}-{mo:02d}")
+            self.date_custom_from.blockSignals(True)
+            self.date_custom_to.blockSignals(True)
+            self.date_custom_from.setDate(QDate(min_date.year, min_date.month, min_date.day))
+            self.date_custom_to.setDate(QDate(max_date.year, max_date.month, max_date.day))
+            self.date_custom_from.blockSignals(False)
+            self.date_custom_to.blockSignals(False)
+        _setup_combo_box(self.cmb_time_month, min_width=170)
+        self.cmb_time_month.blockSignals(False)
 
     def _populate_activity_stats_activities(self, ctx: EventLogContext) -> None:
         """Makes the statistics selector match the active log or shown preview."""
         stats_current = self.cmb_activity_stats.currentText()
-        acts = ctx.activity_freq_df["activity"].astype(str).tolist()
+        acts = (
+            ctx.activity_freq_df["activity"].astype(str).tolist()
+            if not ctx.activity_freq_df.empty
+            else []
+        )
         self.cmb_activity_stats.blockSignals(True)
         self.cmb_activity_stats.clear()
         self.cmb_activity_stats.addItems(acts)
         if stats_current in acts:
             self.cmb_activity_stats.setCurrentText(stats_current)
+        _setup_combo_box(self.cmb_activity_stats, min_width=220)
         self.cmb_activity_stats.blockSignals(False)
         self._render_activity_case_stats()
 
@@ -5986,9 +6018,19 @@ class MainWindow(QMainWindow):
             return
         self._apply_case_subset_filter(ids, self.lbl_q_rule.text())
 
+    def _capture_pending_filter_selection(self) -> None:
+        """Preserves preview metadata and currently selected Case ID across async subset reloads."""
+        self._pending_applied_filter = self._custom_filter_result
+        selected_row = self.table_query_cases.currentIndex().row()
+        raw_ids = getattr(self, "_raw_ids_query", [])
+        self._preferred_query_case_id = (
+            str(raw_ids[selected_row]) if 0 <= selected_row < len(raw_ids) else None
+        )
+
     def _apply_event_subset_filter(self, event_mask: np.ndarray, desc: str) -> None:
         if not self.bundle:
             return
+        self._capture_pending_filter_selection()
         filtered_ctx = build_filtered_event_context(self.bundle.context, event_mask, label=desc)
         self._active_filter_steps.append(desc)
         self._is_filtered_run = True
@@ -6003,15 +6045,7 @@ class MainWindow(QMainWindow):
     def _apply_case_subset_filter(self, case_ids: List[str], desc: str) -> None:
         if not self.bundle or not case_ids:
             return
-        # Preserve the preview description/notes while the active subset is
-        # rebuilt asynchronously.  The returned context becomes the data source
-        # for the table and trace evidence after loading completes.
-        self._pending_applied_filter = self._custom_filter_result
-        selected_row = self.table_query_cases.currentIndex().row()
-        raw_ids = getattr(self, "_raw_ids_query", [])
-        self._preferred_query_case_id = (
-            str(raw_ids[selected_row]) if 0 <= selected_row < len(raw_ids) else None
-        )
+        self._capture_pending_filter_selection()
         filtered_ctx = build_filtered_context(self.bundle.context, case_ids, label=desc)
         self._active_filter_steps.append(desc)
         self._is_filtered_run = True
@@ -6036,8 +6070,13 @@ class MainWindow(QMainWindow):
                 pending.case_summary_df.set_index("case_id")["detail_note"].astype(str).to_dict()
             )
         active_cases = ctx.case_summary_df.reset_index(drop=True).copy()
-        active_cases["detail_note"] = active_cases["case_id"].astype(str).map(detail_notes).fillna("â€”")
+        active_cases["detail_note"] = active_cases["case_id"].astype(str).map(detail_notes).fillna("—")
         active_count = int(len(active_cases))
+        active_events = (
+            int(ctx.report.total_events)
+            if pending.filter_level == "event"
+            else (int(pd.to_numeric(active_cases["event_count"], errors="coerce").fillna(0).sum()) if active_count else 0)
+        )
         return GenericFilterResult(
             rule_type=pending.rule_type,
             rule_description=pending.rule_description,
@@ -6048,6 +6087,17 @@ class MainWindow(QMainWindow):
             case_summary_df=active_cases,
             highlight_activity_a=pending.highlight_activity_a,
             highlight_activity_b=pending.highlight_activity_b,
+            filter_level=pending.filter_level,
+            matching_event_count=active_events,
+            total_events_denominator=pending.total_events_denominator,
+            matched_activities=list(pending.matched_activities),
+            highlight_activities=list(pending.highlight_activities),
+            highlight_lifecycles=list(pending.highlight_lifecycles),
+            cases_with_events_after_range_count=pending.cases_with_events_after_range_count,
+            range_end_date=pending.range_end_date,
+            cases_with_events_before_range_count=pending.cases_with_events_before_range_count,
+            range_start_date=pending.range_start_date,
+            time_mode=pending.time_mode,
         )
 
     def _reset_active_log_filter(self) -> None:
@@ -6186,6 +6236,12 @@ class MainWindow(QMainWindow):
                     for i, ev in enumerate(ev_list)
                     if str(ev.get("lifecycle:transition", "")).strip().lower() in hl_lcs
                 ]
+            elif flt.rule_type == "startpoint" and ev_list:
+                hl_indices = [0]
+            elif flt.rule_type == "endpoint" and ev_list:
+                hl_indices = [len(ev_list) - 1]
+            elif flt.rule_type == "start_end" and ev_list:
+                hl_indices = sorted({0, len(ev_list) - 1})
             else:
                 hl_acts = {flt.highlight_activity_a}
                 if flt.highlight_activity_b:
