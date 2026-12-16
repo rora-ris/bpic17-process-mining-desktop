@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 from PySide6.QtCore import (
     QAbstractTableModel,
+    QDate,
     QModelIndex,
     QObject,
     QPoint,
@@ -55,6 +56,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDoubleSpinBox,
+    QDateEdit,
     QFileDialog,
     QFrame,
     QGraphicsEllipseItem,
@@ -103,6 +105,7 @@ from .analyzer import (
     GenericFilterResult,
     OverviewResult,
     ResourceStatsResult,
+    TIME_FILTER_MODES,
     TimelineStatsResult,
     VariantsResult,
     analyze_exercise_11_7,
@@ -117,6 +120,7 @@ from .analyzer import (
     compute_timeline_stats,
     compute_variants_data,
     evaluate_custom_filter,
+    month_date_range,
 )
 from .core import (
     EventLogContext,
@@ -4931,6 +4935,7 @@ class MainWindow(QMainWindow):
             "Eventually Follows (A -> B)",
             "Performance (Durasi Hari)",
             "Top Varian (Variation)",
+            "Rentang Waktu Case (Timeframe)",
         ])
         _setup_combo_box(self.cmb_custom_rule, min_width=240)
         self.cmb_custom_rule.currentIndexChanged.connect(self._on_custom_rule_changed)
@@ -4979,6 +4984,61 @@ class MainWindow(QMainWindow):
             f"background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid #CBD5E1; border-radius: 6px; padding: 4px 8px;"
         )
         cf_l.addWidget(self.spn_perf_max)
+
+        self.lbl_custom_date_from = QLabel("Mulai")
+        self.lbl_custom_date_from.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 13px;")
+
+        # Timeframe mode: which part of the case must fall within the date range
+        self.cmb_time_mode = QComboBox()
+        for mode_key, mode_label in (
+            ("started", "Dimulai dalam rentang"),
+            ("completed", "Selesai dalam rentang"),
+            ("contained", "Seluruhnya dalam rentang"),
+            ("intersecting", "Beririsan dengan rentang"),
+        ):
+            self.cmb_time_mode.addItem(mode_label, mode_key)
+        self.cmb_time_mode.setToolTip(
+            "Dimulai: tanggal event pertama case. Selesai: tanggal event terakhir. "
+            "Seluruhnya: semua event berada dalam rentang. Beririsan: case aktif pada rentang. "
+            "Semua tanggal memakai zona waktu asli pada berkas XES."
+        )
+        _setup_combo_box(self.cmb_time_mode, min_width=200)
+        cf_l.addWidget(self.cmb_time_mode)
+
+        # Month preset (fills the inclusive first and last day of the month)
+        self.cmb_time_month = QComboBox()
+        self.cmb_time_month.addItem("Rentang kustom", None)
+        _setup_combo_box(self.cmb_time_month, min_width=170)
+        self.cmb_time_month.currentIndexChanged.connect(self._on_time_month_preset_changed)
+        cf_l.addWidget(self.cmb_time_month)
+
+        cf_l.addWidget(self.lbl_custom_date_from)
+
+        self.date_custom_from = QDateEdit()
+        self.date_custom_from.setCalendarPopup(True)
+        self.date_custom_from.setDisplayFormat("yyyy-MM-dd")
+        self.date_custom_from.setDate(QDate.currentDate())
+        self.date_custom_from.setStyleSheet(
+            f"background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid #CBD5E1; "
+            "border-radius: 6px; padding: 4px 8px;"
+        )
+        cf_l.addWidget(self.date_custom_from)
+
+        self.lbl_custom_date_to = QLabel("Sampai")
+        self.lbl_custom_date_to.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 13px;")
+        cf_l.addWidget(self.lbl_custom_date_to)
+
+        self.date_custom_to = QDateEdit()
+        self.date_custom_to.setCalendarPopup(True)
+        self.date_custom_to.setDisplayFormat("yyyy-MM-dd")
+        self.date_custom_to.setDate(QDate.currentDate())
+        self.date_custom_to.setStyleSheet(
+            f"background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid #CBD5E1; "
+            "border-radius: 6px; padding: 4px 8px;"
+        )
+        cf_l.addWidget(self.date_custom_to)
+        self.date_custom_from.dateChanged.connect(self._on_time_dates_edited)
+        self.date_custom_to.dateChanged.connect(self._on_time_dates_edited)
 
         self.chk_custom_complete = QCheckBox("Hanya complete")
         self.chk_custom_complete.setChecked(True)
@@ -5434,13 +5494,74 @@ class MainWindow(QMainWindow):
         if "O_Accepted" in acts:
             self.cmb_custom_act_b.setCurrentText("O_Accepted")
 
+        tf = b.context.get_case_local_date_frame()
+        month_names = (
+            "", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+            "Juli", "Agustus", "September", "Oktober", "November", "Desember",
+        )
+        self.cmb_time_month.blockSignals(True)
+        self.cmb_time_month.clear()
+        self.cmb_time_month.addItem("Rentang kustom", None)
+        if not tf.empty:
+            min_date = tf["earliest_date"].min().date()
+            max_date = tf["latest_date"].max().date()
+            ym_pairs = sorted(
+                {(d.year, d.month) for d in tf["start_date"]}
+                | {(d.year, d.month) for d in tf["latest_date"]}
+            )
+            for yr, mo in ym_pairs:
+                self.cmb_time_month.addItem(f"{month_names[mo]} {yr}", f"{yr:04d}-{mo:02d}")
+            self.date_custom_from.blockSignals(True)
+            self.date_custom_to.blockSignals(True)
+            self.date_custom_from.setDate(QDate(min_date.year, min_date.month, min_date.day))
+            self.date_custom_to.setDate(QDate(max_date.year, max_date.month, max_date.day))
+            self.date_custom_from.blockSignals(False)
+            self.date_custom_to.blockSignals(False)
+        _setup_combo_box(self.cmb_time_month, min_width=170)
+        self.cmb_time_month.blockSignals(False)
+
+    def _selected_month_ym(self) -> Optional[Tuple[int, int]]:
+        val = self.cmb_time_month.currentData()
+        if not val:
+            return None
+        if isinstance(val, (tuple, list)) and len(val) == 2:
+            return int(val[0]), int(val[1])
+        parts = str(val).split("-")
+        return (int(parts[0]), int(parts[1])) if len(parts) == 2 else None
+
+    def _on_time_month_preset_changed(self, _idx: int = 0) -> None:
+        ym = self._selected_month_ym()
+        if not ym:
+            return
+        first, last = month_date_range(ym[0], ym[1])
+        for w in (self.date_custom_from, self.date_custom_to):
+            w.blockSignals(True)
+        self.date_custom_from.setDate(QDate(first.year, first.month, first.day))
+        self.date_custom_to.setDate(QDate(last.year, last.month, last.day))
+        for w in (self.date_custom_from, self.date_custom_to):
+            w.blockSignals(False)
+
+    def _on_time_dates_edited(self, _d: Any = None) -> None:
+        """Switches the month preset back to 'Rentang kustom' when dates are edited manually."""
+        ym = self._selected_month_ym()
+        if not ym:
+            return
+        first, last = month_date_range(ym[0], ym[1])
+        cur_from = self.date_custom_from.date().toPython()
+        cur_to = self.date_custom_to.date().toPython()
+        if cur_from != first or cur_to != last:
+            self.cmb_time_month.blockSignals(True)
+            self.cmb_time_month.setCurrentIndex(0)
+            self.cmb_time_month.blockSignals(False)
+
     def _on_custom_rule_changed(self) -> None:
         idx = self.cmb_custom_rule.currentIndex()
         is_seq = idx == 4
         is_perf = idx == 5
         is_var = idx == 6
+        is_time_range = idx == 7
         is_rep = idx in (2, 3, 6)
-        self.cmb_custom_act_a.setVisible(not (is_perf or is_var))
+        self.cmb_custom_act_a.setVisible(not (is_perf or is_var or is_time_range))
         self.lbl_custom_arrow.setVisible(is_seq)
         self.cmb_custom_act_b.setVisible(is_seq)
         self.spn_custom_min.setVisible(is_rep)
@@ -5452,6 +5573,12 @@ class MainWindow(QMainWindow):
             self.spn_custom_min.setSuffix("x")
         self.spn_perf_min.setVisible(is_perf)
         self.spn_perf_max.setVisible(is_perf)
+        self.lbl_custom_date_from.setVisible(is_time_range)
+        self.date_custom_from.setVisible(is_time_range)
+        self.lbl_custom_date_to.setVisible(is_time_range)
+        self.date_custom_to.setVisible(is_time_range)
+        self.cmb_time_mode.setVisible(is_time_range)
+        self.cmb_time_month.setVisible(is_time_range)
         self.chk_custom_complete.setVisible(idx in (0, 2, 3))
 
     def _run_custom_filter(self) -> None:
@@ -5460,20 +5587,29 @@ class MainWindow(QMainWindow):
             return
         rule_keys = [
             "contains", "endpoint", "repeated_complete", "same_resource",
-            "eventually_follows", "performance", "top_variants",
+            "eventually_follows", "performance", "top_variants", "time_range",
         ]
         r_type = rule_keys[self.cmb_custom_rule.currentIndex()]
-        self._custom_filter_result = evaluate_custom_filter(
-            b.context,
-            rule_type=r_type,
-            activity_a=self.cmb_custom_act_a.currentText(),
-            activity_b=self.cmb_custom_act_b.currentText(),
-            min_count=int(self.spn_custom_min.value()),
-            complete_only=self.chk_custom_complete.isChecked(),
-            min_days=float(self.spn_perf_min.value()),
-            max_days=float(self.spn_perf_max.value()),
-            variants_res=b.variants,
-        )
+        try:
+            self._custom_filter_result = evaluate_custom_filter(
+                b.context,
+                rule_type=r_type,
+                activity_a=self.cmb_custom_act_a.currentText(),
+                activity_b=self.cmb_custom_act_b.currentText(),
+                min_count=int(self.spn_custom_min.value()),
+                complete_only=self.chk_custom_complete.isChecked(),
+                min_days=float(self.spn_perf_min.value()),
+                max_days=float(self.spn_perf_max.value()),
+                variants_res=b.variants,
+                start_date=self.date_custom_from.date().toString("yyyy-MM-dd"),
+                end_date=self.date_custom_to.date().toString("yyyy-MM-dd"),
+                time_mode=str(self.cmb_time_mode.currentData() or "started"),
+            )
+        except ValueError as exc:
+            self._custom_filter_result = None
+            self._render_filter_query_view()
+            QMessageBox.warning(self, "Rentang Tanggal Tidak Valid", str(exc))
+            return
         self._render_filter_query_view()
 
     def _apply_current_query_to_active_log(self) -> None:
@@ -5536,6 +5672,15 @@ class MainWindow(QMainWindow):
             self.lbl_q_dur_badge.setText(f"Rata-rata {fmt_num(flt.mean_duration_days, p)} hari")
             self.lbl_q_dur_badge.setVisible(True)
             self.lbl_q_rule.setText(flt.rule_description)
+            if flt.rule_type == "time_range":
+                self.lbl_q_subnote.setText(
+                    f"Analisis: {fmt_int(flt.cases_with_events_after_range_count)} case hasil filter memiliki "
+                    f"setidaknya satu event setelah {flt.range_end_date} dan "
+                    f"{fmt_int(flt.cases_with_events_before_range_count)} case memiliki event sebelum "
+                    f"{flt.range_start_date} (tanggal lokal asli). Seluruh {fmt_int(flt.matched_event_count)} event "
+                    f"dari case terpilih tetap dipertahankan."
+                )
+                self.lbl_q_subnote.setVisible(True)
             df_src = flt.case_summary_df
             if not df_src.empty:
                 raw_ids = df_src["case_id"].astype(str).tolist()

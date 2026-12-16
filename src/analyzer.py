@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -803,6 +804,50 @@ class GenericFilterResult:
     case_summary_df: pd.DataFrame
     highlight_activity_a: str = ""
     highlight_activity_b: str = ""
+    cases_with_events_after_range_count: int = 0
+    range_end_date: Optional[str] = None
+    cases_with_events_before_range_count: int = 0
+    range_start_date: Optional[str] = None
+    time_mode: Optional[str] = None
+    matched_event_count: int = 0
+
+
+# Timeframe filter modes (key -> Indonesian description used in rule text and the GUI)
+TIME_FILTER_MODES: Dict[str, str] = {
+    "started": "Case dimulai (event pertama) antara",
+    "completed": "Case selesai (event terakhir) antara",
+    "contained": "Seluruh event case berada di antara",
+    "intersecting": "Case aktif (beririsan) di antara",
+}
+
+
+def _parse_date_range(start_date: Any, end_date: Any) -> Tuple[date, date]:
+    """Parses an inclusive [start_date, end_date] range from date objects or ISO strings."""
+    if start_date is None or end_date is None or str(start_date).strip() == "" or str(end_date).strip() == "":
+        raise ValueError("Tanggal mulai dan tanggal akhir wajib diisi untuk filter waktu.")
+
+    def _one(val: Any) -> date:
+        if isinstance(val, pd.Timestamp):
+            return val.date()
+        if isinstance(val, date):
+            return val if type(val) is date else val.date()  # datetime -> date
+        try:
+            return date.fromisoformat(str(val).strip()[:10])
+        except ValueError as exc:
+            raise ValueError(f"Format tanggal tidak valid (gunakan YYYY-MM-DD): {val}") from exc
+
+    start_day = _one(start_date)
+    end_day = _one(end_date)
+    if end_day < start_day:
+        raise ValueError("Tanggal akhir tidak boleh lebih awal daripada tanggal mulai.")
+    return start_day, end_day
+
+
+def month_date_range(year: int, month: int) -> Tuple[date, date]:
+    """Returns the inclusive first and last calendar day of a month (e.g. November 2011)."""
+    first = date(int(year), int(month), 1)
+    last = (pd.Timestamp(first) + pd.offsets.MonthEnd(0)).date()
+    return first, last
 
 
 def compute_dfg_data(ctx: EventLogContext) -> DfgResult:
@@ -1172,6 +1217,9 @@ def evaluate_custom_filter(
     min_days: float = 0.0,
     max_days: float = 99999.0,
     variants_res: Optional[VariantsResult] = None,
+    start_date: Optional[Any] = None,
+    end_date: Optional[Any] = None,
+    time_mode: str = "started",
 ) -> GenericFilterResult:
     """Evaluates generic interactive process filters (Disco-style Filters & Section 12).
 
@@ -1183,6 +1231,13 @@ def evaluate_custom_filter(
       - "eventually_follows": activity_a precedes activity_b at trace position i < j.
       - "performance": Case duration between min_days and max_days.
       - "top_variants": Cases belonging to top min_count most frequent variants.
+      - "time_range": Timeframe filter on local XES dates between start_date and end_date
+        (inclusive), using time_mode:
+          * "started"      : first event (trace order) falls in the range,
+          * "completed"    : latest event falls in the range,
+          * "contained"    : every event of the case falls in the range,
+          * "intersecting" : at least one day of the case overlaps the range.
+        All events of the matched cases are kept (case-level filter).
     """
     df = ctx.df
     cs = ctx.case_summary_df
@@ -1190,7 +1245,9 @@ def evaluate_custom_filter(
     case_col = "case:concept:name"
     act_col = "concept:name"
 
-    if total_cases == 0 or (not activity_a and rule_type not in ("performance", "top_variants")):
+    if total_cases == 0 or (
+        not activity_a and rule_type not in ("performance", "top_variants", "time_range")
+    ):
         empty_cs = cs.iloc[0:0].copy()
         empty_cs["detail_note"] = []
         return GenericFilterResult(rule_type, "Belum ada filter", 0, total_cases, 0.0, 0.0, empty_cs)
@@ -1198,6 +1255,11 @@ def evaluate_custom_filter(
     matched_ids: List[str] = []
     notes_map: Dict[str, str] = {}
     rule_desc = ""
+    cases_with_events_after_range_count = 0
+    cases_with_events_before_range_count = 0
+    range_start_date: Optional[str] = None
+    range_end_date: Optional[str] = None
+    time_mode_used: Optional[str] = None
 
     if rule_type == "contains":
         sub = df[df[act_col] == activity_a]
@@ -1281,6 +1343,45 @@ def evaluate_custom_filter(
             f"Performance Filter: Durasi case antara {lo:.1f} sampai {hi:.1f} hari."
         )
 
+    elif rule_type == "time_range":
+        start_day, end_day = _parse_date_range(start_date, end_date)
+        mode = (time_mode or "started").strip().lower()
+        if mode not in TIME_FILTER_MODES:
+            raise ValueError(f"Mode filter waktu tidak dikenal: {time_mode}")
+
+        tf = ctx.get_case_local_date_frame()
+        lo = pd.Timestamp(start_day)
+        hi = pd.Timestamp(end_day)
+        s_d = tf["start_date"]
+        e_d = tf["earliest_date"]
+        l_d = tf["latest_date"]
+        if mode == "started":
+            mask = (s_d >= lo) & (s_d <= hi)
+        elif mode == "completed":
+            mask = (l_d >= lo) & (l_d <= hi)
+        elif mode == "contained":
+            mask = (e_d >= lo) & (l_d <= hi)
+        else:  # intersecting
+            mask = (e_d <= hi) & (l_d >= lo)
+
+        sel = tf[mask.to_numpy()]
+        matched_ids = sel.index.astype(str).tolist()
+        cases_with_events_after_range_count = int((sel["latest_date"] > hi).sum())
+        cases_with_events_before_range_count = int((sel["earliest_date"] < lo).sum())
+        range_start_date = start_day.isoformat()
+        range_end_date = end_day.isoformat()
+        time_mode_used = mode
+        starts_txt = sel["start_date"].dt.strftime("%Y-%m-%d").tolist()
+        latest_txt = sel["latest_date"].dt.strftime("%Y-%m-%d").tolist()
+        notes_map = {
+            cid: f"Event pertama {s_txt}, event terakhir {l_txt}"
+            for cid, s_txt, l_txt in zip(matched_ids, starts_txt, latest_txt)
+        }
+        rule_desc = (
+            f"Time Filter: {TIME_FILTER_MODES[mode]} {start_day.isoformat()} sampai {end_day.isoformat()} "
+            "(inklusif, tanggal lokal sesuai zona waktu asli XES). Seluruh event dari case terpilih dipertahankan."
+        )
+
     elif rule_type == "top_variants":
         k_top = max(int(min_count), 1)
         vr = variants_res or compute_variants_data(ctx)
@@ -1303,6 +1404,11 @@ def evaluate_custom_filter(
 
     cnt = len(matched_ids)
     pct = (cnt / total_cases * 100.0) if total_cases > 0 else 0.0
+    matched_event_count = (
+        int(pd.to_numeric(matched_cs["event_count"], errors="coerce").fillna(0).sum())
+        if matched_ids and "event_count" in matched_cs.columns
+        else 0
+    )
     return GenericFilterResult(
         rule_type=rule_type,
         rule_description=rule_desc,
@@ -1311,8 +1417,14 @@ def evaluate_custom_filter(
         matching_percentage=pct,
         mean_duration_days=mean_dur,
         case_summary_df=matched_cs,
-        highlight_activity_a=activity_a,
+        highlight_activity_a="" if rule_type == "time_range" else activity_a,
         highlight_activity_b=activity_b or "",
+        cases_with_events_after_range_count=cases_with_events_after_range_count,
+        range_end_date=range_end_date,
+        cases_with_events_before_range_count=cases_with_events_before_range_count,
+        range_start_date=range_start_date,
+        time_mode=time_mode_used,
+        matched_event_count=matched_event_count,
     )
 
 
@@ -1400,4 +1512,22 @@ def build_filtered_context(ctx: EventLogContext, matched_case_ids: List[str], la
         total_cases=int(sub_df["case:concept:name"].nunique()) if not sub_df.empty else 0,
         total_events=int(len(sub_df)),
     )
-    return EventLogContext(sub_df, new_rep)
+    return EventLogContext(
+        sub_df,
+        new_rep,
+        case_start_local_dates={
+            case_id: local_date
+            for case_id, local_date in ctx.case_start_local_dates.items()
+            if case_id in keep_set
+        },
+        case_latest_local_dates={
+            case_id: local_date
+            for case_id, local_date in ctx.case_latest_local_dates.items()
+            if case_id in keep_set
+        },
+        case_earliest_local_dates={
+            case_id: local_date
+            for case_id, local_date in ctx.case_earliest_local_dates.items()
+            if case_id in keep_set
+        },
+    )

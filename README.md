@@ -31,6 +31,7 @@ Antarmuka mengadopsi tata letak **6-Tab Light Mode** sesuai [`DESIGN.md`](DESIGN
    - Menampilkan jumlah case, persentase terhadap denominator total case aktif, posisi indeks event pembukti, `StripAlur` bukti urutan, serta analisis tambahan terpisah pada level `OfferID` (Bagian 7.3).
 6. **F07 — Tab `Case Explorer`, Checklist Demo, & Modal `Ekspor`**
    - **Case Explorer**: Pencarian Case ID dengan *debounce* (`180 ms`), dropdown filter per kelompok soal (dengan tampilan jumlah dan persentase terhadap total case), penyorotan baris kejadian bukti di trace lengkap, tampilan sub-teks *lifecycle*, serta opsi kolom detail dinamis (`Offer ID` & `Event ID` untuk BPIC17, atau atribut event aktif seperti `org:group`, `Diagnose`, `CRP` untuk Sepsis).
+   - **Filter & Query**: Filter rentang tanggal waktu mulai case yang inklusif berdasarkan timestamp event pertama dalam zona waktu yang tertulis di XES; seluruh event dari case yang cocok tetap disertakan. Hasil juga menunjukkan jumlah case terpilih yang memiliki event setelah tanggal akhir.
    - **Checklist Demo**: Panel geser kanan yang memantau progres butir demonstrasi Tahap 1 maupun Tahap 2 secara otomatis maupun manual.
    - **Ekspor (CSV & HTML)**: Modal **Ekspor** di header (serta tombol `Ekspor CSV soal ini` di tiap tab soal dan `Ekspor PNG` / `Ekspor SVG` / `Ekspor Metrik CSV` di tab `Process Discovery`).
 
@@ -131,3 +132,4 @@ python -m pytest -v
    - Amati Petri net pada kanvas interaktif (gunakan `Zoom -`, `Zoom +`, `Fit`, `100%`, atau ekspor **PNG** / **SVG**), periksa status **Soundness** (`Sound` / `Not Sound` / `N/A`), keempat metrik kualitas (**Fitness**, **Precision**, **Generalization**, **Simplicity**), diagnostik, dan tombol **Ekspor Metrik CSV**.
 5. **Verifikasi Fitur Tahap 1 (Tab `Exercise 11.7`, `11.15 & 11.18`, `11.22`, & `Case Explorer`)**:
    - Saat dataset BPIC17 dimuat, seluruh jawaban Exercise 11.7 A–E, 11.15, 11.18, 11.22, penelusuran `Case Explorer`, serta ekspor CSV/HTML tetap berfungsi penuh.
+6. **Filter waktu case**: Buka **Statistics → Filter & Kueri**, pilih **Case Start Date Range**, atur tanggal mulai dan akhir (inklusif), lalu klik **Uji Filter**. Pemilihan menggunakan tanggal lokal event pertama seperti tertulis pada XES, mempertahankan semua event case terpilih, dan menampilkan jumlah case yang memiliki event setelah tanggal akhir. Klik **Terapkan ke log aktif** bila ingin menganalisis subset tersebut.
