@@ -111,6 +111,7 @@ from .analyzer import (
     analyze_exercise_11_22,
     analyze_overview,
     build_filtered_context,
+    build_filtered_event_context,
     compute_dfg_animation_tokens,
     compute_dfg_data,
     compute_resource_stats,
@@ -734,6 +735,46 @@ class BadgeStatus(QLabel):
                 f"border: 1px solid {RED_BORDER}; border-radius: 8px; "
                 f"padding: 4px 14px; font-size: 13px; font-weight: 700;"
             )
+
+
+class LifecycleCheckBox(QCheckBox):
+    """Clean capsule pill toggle with circular status dot for lifecycle filters."""
+
+    def __init__(self, text: str, parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self.setCursor(QCursor(Qt.PointingHandCursor))
+        self.setFixedHeight(30)
+        self.setStyleSheet(
+            f"QCheckBox {{ "
+            f"background-color: #F1F5F9; color: #475569; "
+            f"border: 1px solid {BORDER}; border-radius: 15px; "
+            f"padding: 0px 13px; spacing: 8px; font-size: 13px; font-weight: 500; "
+            f"}} "
+            f"QCheckBox:hover {{ "
+            f"background-color: #E2E8F0; border-color: #CBD5E1; color: {TEXT_PRIMARY}; "
+            f"}} "
+            f"QCheckBox:pressed {{ "
+            f"background-color: #CBD5E1; "
+            f"}} "
+            f"QCheckBox:checked {{ "
+            f"background-color: {NAVY}; color: #FFFFFF; "
+            f"border: 1px solid {NAVY}; font-weight: 600; "
+            f"}} "
+            f"QCheckBox:checked:hover {{ "
+            f"background-color: #16307A; border-color: #16307A; "
+            f"}} "
+            f"QCheckBox::indicator {{ "
+            f"width: 8px; height: 8px; border-radius: 5px; "
+            f"border: 1.5px solid #94A3B8; background-color: transparent; "
+            f"}} "
+            f"QCheckBox::indicator:hover {{ "
+            f"border-color: #64748B; "
+            f"}} "
+            f"QCheckBox::indicator:checked {{ "
+            f"width: 8px; height: 8px; border-radius: 5px; "
+            f"border: 1.5px solid #FFFFFF; background-color: #FFFFFF; "
+            f"}}"
+        )
 
 
 class BarAktivitas(QWidget):
@@ -3251,6 +3292,7 @@ class MainWindow(QMainWindow):
         self._original_bundle: Optional[FullAnalysisBundle] = None
         self._is_filtered_run: bool = False
         self.active_filter_desc: str = ""
+        self._active_filter_steps: List[str] = []
         self.worker: Optional[AnalysisWorker] = None
         self.discovery_result: Optional[DiscoveryRunResult] = None
         self.discovery_worker: Optional[DiscoveryWorker] = None
@@ -3263,6 +3305,7 @@ class MainWindow(QMainWindow):
         self.selected_variant_filter: Optional[str] = None
         self.case_detail_mode: str = "graph"
         self._custom_filter_result: Optional[GenericFilterResult] = None
+        self.lifecycle_checkboxes: Dict[str, QCheckBox] = {}
 
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(45)
@@ -3876,6 +3919,11 @@ class MainWindow(QMainWindow):
         self.btn_disc_both.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_disc_both.clicked.connect(lambda: self._start_discovery_worker("both"))
         ctrl_row.addWidget(self.btn_disc_both)
+
+        self.btn_disc_filter = QPushButton("Filter && Kueri")
+        self.btn_disc_filter.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_disc_filter.clicked.connect(lambda: self._open_filter_workbench())
+        ctrl_row.addWidget(self.btn_disc_filter)
         layout.addLayout(ctrl_row)
 
         # 2. Status & metadata row
@@ -4920,7 +4968,13 @@ class MainWindow(QMainWindow):
         self.custom_filter_bar.setStyleSheet(
             f"QFrame#CustomFilterBar {{ background-color: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 10px; }}"
         )
-        cf_l = FlowLayout(self.custom_filter_bar, margin=12, h_spacing=10, v_spacing=8)
+        bar_v = QVBoxLayout(self.custom_filter_bar)
+        bar_v.setContentsMargins(12, 10, 12, 10)
+        bar_v.setSpacing(8)
+
+        cf_top_widget = QWidget()
+        cf_top_widget.setStyleSheet("background: transparent;")
+        cf_l = FlowLayout(cf_top_widget, margin=0, h_spacing=10, v_spacing=8)
 
         self.cmb_custom_rule = QComboBox()
         self.cmb_custom_rule.addItems([
@@ -4931,6 +4985,8 @@ class MainWindow(QMainWindow):
             "Eventually Follows (A -> B)",
             "Performance (Durasi Hari)",
             "Top Varian (Variation)",
+            "Activity Filter (Custom String)",
+            "Lifecycle Filter",
         ])
         _setup_combo_box(self.cmb_custom_rule, min_width=240)
         self.cmb_custom_rule.currentIndexChanged.connect(self._on_custom_rule_changed)
@@ -4947,6 +5003,33 @@ class MainWindow(QMainWindow):
         self.cmb_custom_act_b = QComboBox()
         _setup_combo_box(self.cmb_custom_act_b, min_width=190)
         cf_l.addWidget(self.cmb_custom_act_b)
+
+        self.cmb_act_match_mode = QComboBox()
+        self.cmb_act_match_mode.addItem("Berawalan (Starts with)", "starts_with")
+        self.cmb_act_match_mode.addItem("Mengandung (Contains)", "contains")
+        self.cmb_act_match_mode.addItem("Berakhiran (Ends with)", "ends_with")
+        self.cmb_act_match_mode.addItem("Persis sama (Exact)", "exact")
+        self.cmb_act_match_mode.addItem("Regex", "regex")
+        _setup_combo_box(self.cmb_act_match_mode, min_width=185)
+        cf_l.addWidget(self.cmb_act_match_mode)
+
+        self.txt_custom_act_pattern = QLineEdit()
+        self.txt_custom_act_pattern.setPlaceholderText("Contoh: A_ atau A_, O_")
+        self.txt_custom_act_pattern.setMinimumWidth(200)
+        self.txt_custom_act_pattern.returnPressed.connect(self._run_custom_filter)
+        cf_l.addWidget(self.txt_custom_act_pattern)
+
+        self.chk_act_case_sensitive = QCheckBox("Peka huruf")
+        self.chk_act_case_sensitive.setChecked(False)
+        self.chk_act_case_sensitive.setStyleSheet(f"QCheckBox {{ background: transparent; color: {TEXT_PRIMARY}; font-size: 13px; }}")
+        cf_l.addWidget(self.chk_act_case_sensitive)
+
+        self.cmb_filter_scope = QComboBox()
+        self.cmb_filter_scope.addItem("Simpan event cocok", "keep_events")
+        self.cmb_filter_scope.addItem("Kecualikan event cocok", "exclude_events")
+        self.cmb_filter_scope.addItem("Simpan case yang memuat", "keep_cases")
+        _setup_combo_box(self.cmb_filter_scope, min_width=195)
+        cf_l.addWidget(self.cmb_filter_scope)
 
         self.spn_custom_min = QSpinBox()
         self.spn_custom_min.setRange(1, 500)
@@ -4991,6 +5074,57 @@ class MainWindow(QMainWindow):
         )
         self.btn_run_custom_filter.clicked.connect(self._run_custom_filter)
         cf_l.addWidget(self.btn_run_custom_filter)
+
+        bar_v.addWidget(cf_top_widget)
+
+        # Dynamic dataset-driven Lifecycle selector box (visible for Lifecycle Filter)
+        self.lifecycle_selector_box = QWidget()
+        self.lifecycle_selector_box.setStyleSheet("background: transparent;")
+        lc_box_l = QVBoxLayout(self.lifecycle_selector_box)
+        lc_box_l.setContentsMargins(0, 4, 0, 0)
+        lc_box_l.setSpacing(6)
+
+        lc_hdr = QHBoxLayout()
+        lc_hdr.setContentsMargins(0, 0, 0, 0)
+        lc_hdr.setSpacing(8)
+        lbl_lc_title = QLabel("Pilih Lifecycle dari Dataset:")
+        lbl_lc_title.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; font-weight: 700;")
+        lc_hdr.addWidget(lbl_lc_title)
+
+        self.btn_lc_select_all = QPushButton("Pilih Semua")
+        self.btn_lc_select_all.setFixedHeight(24)
+        self.btn_lc_select_all.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_lc_select_all.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {BLUE_LINK}; border: none; border-radius: 12px; padding: 0 10px; font-size: 12px; font-weight: 600; }} "
+            f"QPushButton:hover {{ background-color: #F1F5F9; }}"
+        )
+        self.btn_lc_select_all.clicked.connect(lambda: self._set_all_lifecycle_checkboxes(True))
+        lc_hdr.addWidget(self.btn_lc_select_all)
+
+        self.btn_lc_clear_all = QPushButton("Kosongkan")
+        self.btn_lc_clear_all.setFixedHeight(24)
+        self.btn_lc_clear_all.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_lc_clear_all.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {TEXT_MUTED}; border: none; border-radius: 12px; padding: 0 10px; font-size: 12px; font-weight: 600; }} "
+            f"QPushButton:hover {{ background-color: #F1F5F9; color: {TEXT_PRIMARY}; }}"
+        )
+        self.btn_lc_clear_all.clicked.connect(lambda: self._set_all_lifecycle_checkboxes(False))
+        lc_hdr.addWidget(self.btn_lc_clear_all)
+        lc_hdr.addStretch()
+        lc_box_l.addLayout(lc_hdr)
+
+        self.lc_checkbox_host = QWidget()
+        self.lc_checkbox_host.setStyleSheet("background: transparent;")
+        self.lc_checkbox_layout = FlowLayout(self.lc_checkbox_host, margin=0, h_spacing=8, v_spacing=8)
+        lc_box_l.addWidget(self.lc_checkbox_host)
+
+        self.lbl_lc_empty = QLabel("Atribut lifecycle:transition tidak tersedia pada dataset ini.")
+        self.lbl_lc_empty.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; font-style: italic;")
+        self.lbl_lc_empty.setVisible(False)
+        lc_box_l.addWidget(self.lbl_lc_empty)
+
+        self.lifecycle_selector_box.setVisible(False)
+        bar_v.addWidget(self.lifecycle_selector_box)
 
         layout.addWidget(self.custom_filter_bar)
 
@@ -5181,6 +5315,7 @@ class MainWindow(QMainWindow):
         self._render_stats_activity_table()
         self._render_stats_resource_table()
         self._populate_custom_filter_activities()
+        self._populate_custom_filter_lifecycles()
         self._custom_filter_result = None
         self._run_custom_filter()
 
@@ -5434,15 +5569,78 @@ class MainWindow(QMainWindow):
         if "O_Accepted" in acts:
             self.cmb_custom_act_b.setCurrentText("O_Accepted")
 
+    def _populate_custom_filter_lifecycles(self) -> None:
+        b = self.bundle
+        if not b:
+            return
+        prev_checked = {k for k, cb in self.lifecycle_checkboxes.items() if cb.isChecked()}
+
+        while self.lc_checkbox_layout.count():
+            item = self.lc_checkbox_layout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self.lifecycle_checkboxes.clear()
+
+        lc_items: List[Tuple[str, Optional[int]]] = []
+        if b.overview.lifecycle_counts:
+            lc_items = [(str(k), int(v)) for k, v in b.overview.lifecycle_counts.items()]
+        elif b.report.has_lifecycle and b.report.lifecycle_values:
+            lc_items = [(str(v).strip().lower(), None) for v in b.report.lifecycle_values if str(v).strip()]
+
+        if not lc_items:
+            self.lbl_lc_empty.setVisible(True)
+            self.btn_lc_select_all.setEnabled(False)
+            self.btn_lc_clear_all.setEnabled(False)
+            return
+
+        self.lbl_lc_empty.setVisible(False)
+        self.btn_lc_select_all.setEnabled(True)
+        self.btn_lc_clear_all.setEnabled(True)
+
+        avail_keys = [k.strip().lower() for k, _ in lc_items]
+        has_overlap = bool(prev_checked.intersection(avail_keys))
+
+        for lc_name, lc_cnt in lc_items:
+            lc_key = lc_name.strip().lower()
+            label_txt = f"{lc_name} ({fmt_int(lc_cnt)})" if lc_cnt is not None else lc_name
+            cb = LifecycleCheckBox(label_txt)
+            cb.setProperty("lifecycle_value", lc_key)
+            cb.setToolTip(f"Klik untuk mengaktifkan/nonaktifkan filter lifecycle '{lc_name}'")
+            if has_overlap:
+                cb.setChecked(lc_key in prev_checked)
+            elif "complete" in avail_keys:
+                cb.setChecked(lc_key == "complete")
+            else:
+                cb.setChecked(lc_key == avail_keys[0])
+            self.lc_checkbox_layout.addWidget(cb)
+            self.lifecycle_checkboxes[lc_key] = cb
+
+    def _set_all_lifecycle_checkboxes(self, checked: bool) -> None:
+        for cb in self.lifecycle_checkboxes.values():
+            cb.setChecked(checked)
+
+    def _get_selected_lifecycles(self) -> List[str]:
+        return [lc_key for lc_key, cb in self.lifecycle_checkboxes.items() if cb.isChecked()]
+
     def _on_custom_rule_changed(self) -> None:
         idx = self.cmb_custom_rule.currentIndex()
         is_seq = idx == 4
         is_perf = idx == 5
         is_var = idx == 6
         is_rep = idx in (2, 3, 6)
-        self.cmb_custom_act_a.setVisible(not (is_perf or is_var))
+        is_act_pat = idx == 7
+        is_lc = idx == 8
+        self.cmb_custom_act_a.setVisible(idx in (0, 1, 2, 3, 4))
         self.lbl_custom_arrow.setVisible(is_seq)
         self.cmb_custom_act_b.setVisible(is_seq)
+        self.cmb_act_match_mode.setVisible(is_act_pat)
+        self.txt_custom_act_pattern.setVisible(is_act_pat)
+        self.chk_act_case_sensitive.setVisible(is_act_pat)
+        self.cmb_filter_scope.setVisible(is_act_pat or is_lc)
+        self.lifecycle_selector_box.setVisible(is_lc)
         self.spn_custom_min.setVisible(is_rep)
         if is_var:
             self.spn_custom_min.setPrefix("Top ")
@@ -5453,6 +5651,7 @@ class MainWindow(QMainWindow):
         self.spn_perf_min.setVisible(is_perf)
         self.spn_perf_max.setVisible(is_perf)
         self.chk_custom_complete.setVisible(idx in (0, 2, 3))
+        self.custom_filter_bar.updateGeometry()
 
     def _run_custom_filter(self) -> None:
         b = self.bundle
@@ -5461,8 +5660,10 @@ class MainWindow(QMainWindow):
         rule_keys = [
             "contains", "endpoint", "repeated_complete", "same_resource",
             "eventually_follows", "performance", "top_variants",
+            "activity_pattern", "lifecycle",
         ]
-        r_type = rule_keys[self.cmb_custom_rule.currentIndex()]
+        idx = self.cmb_custom_rule.currentIndex()
+        r_type = rule_keys[idx] if 0 <= idx < len(rule_keys) else "contains"
         self._custom_filter_result = evaluate_custom_filter(
             b.context,
             rule_type=r_type,
@@ -5473,6 +5674,11 @@ class MainWindow(QMainWindow):
             min_days=float(self.spn_perf_min.value()),
             max_days=float(self.spn_perf_max.value()),
             variants_res=b.variants,
+            activity_pattern=self.txt_custom_act_pattern.text(),
+            activity_match_mode=str(self.cmb_act_match_mode.currentData() or "starts_with"),
+            case_sensitive=self.chk_act_case_sensitive.isChecked(),
+            lifecycle_values=self._get_selected_lifecycles(),
+            filter_scope=str(self.cmb_filter_scope.currentData() or "keep_events"),
         )
         self._render_filter_query_view()
 
@@ -5480,18 +5686,40 @@ class MainWindow(QMainWindow):
         b = self.bundle
         if not b:
             return
+        flt = self._custom_filter_result
         ids = getattr(self, "_raw_ids_query", [])
+        if flt is not None and flt.filter_level == "event" and flt.event_mask is not None:
+            if flt.matching_event_count == 0 or not ids:
+                QMessageBox.information(self, "Filter Kosong", "Tidak ada event cocok untuk diterapkan sebagai subset aktif.")
+                return
+            self._apply_event_subset_filter(flt.event_mask, flt.rule_description)
+            return
         if not ids:
             QMessageBox.information(self, "Filter Kosong", "Tidak ada case cocok untuk diterapkan sebagai subset aktif.")
             return
         self._apply_case_subset_filter(ids, self.lbl_q_rule.text())
 
+    def _apply_event_subset_filter(self, event_mask: np.ndarray, desc: str) -> None:
+        if not self.bundle:
+            return
+        filtered_ctx = build_filtered_event_context(self.bundle.context, event_mask, label=desc)
+        self._active_filter_steps.append(desc)
+        self._is_filtered_run = True
+        self.active_filter_desc = " + ".join(self._active_filter_steps)
+        self._reset_discovery_state("Log aktif disaring (level event). Jalankan Process Discovery untuk menganalisis subset.")
+        self.start_analysis(
+            self.bundle.report.file_path,
+            existing_context=filtered_ctx,
+            keep_original_bundle=True,
+        )
+
     def _apply_case_subset_filter(self, case_ids: List[str], desc: str) -> None:
         if not self.bundle or not case_ids:
             return
         filtered_ctx = build_filtered_context(self.bundle.context, case_ids, label=desc)
+        self._active_filter_steps.append(desc)
         self._is_filtered_run = True
-        self.active_filter_desc = desc
+        self.active_filter_desc = " + ".join(self._active_filter_steps)
         self._reset_discovery_state("Log aktif disaring. Jalankan Process Discovery untuk menganalisis subset.")
         self.start_analysis(
             self.bundle.report.file_path,
@@ -5504,6 +5732,7 @@ class MainWindow(QMainWindow):
             return
         self._is_filtered_run = False
         self.active_filter_desc = ""
+        self._active_filter_steps = []
         self.filter_banner.setVisible(False)
         self._reset_discovery_state("Kembali ke log penuh. Jalankan Process Discovery jika diperlukan.")
         self._on_analysis_finished(self._original_bundle)
@@ -5530,12 +5759,44 @@ class MainWindow(QMainWindow):
             self.lbl_q_badge.setText("Tekan Uji Filter")
             self.lbl_q_rule.setText("Atur aturan filter proses di atas lalu klik Uji Filter.")
         else:
-            self.lbl_q_answer.setText(f"{fmt_int(flt.matching_case_count)} case")
-            self.lbl_q_pct.setText(f"{fmt_num(flt.matching_percentage, p)}%")
-            self.lbl_q_badge.setText(f"{fmt_int(flt.matching_case_count)} dari {fmt_int(flt.total_cases_denominator)} case")
+            if flt.filter_level == "event":
+                ev_pct = (
+                    (flt.matching_event_count / flt.total_events_denominator * 100.0)
+                    if flt.total_events_denominator > 0
+                    else 0.0
+                )
+                self.lbl_q_answer.setText(f"{fmt_int(flt.matching_event_count)} event")
+                self.lbl_q_pct.setText(f"{fmt_num(ev_pct, p)}%")
+                self.lbl_q_badge.setText(
+                    f"{fmt_int(flt.matching_event_count)} dari {fmt_int(flt.total_events_denominator)} event • "
+                    f"{fmt_int(flt.matching_case_count)} dari {fmt_int(flt.total_cases_denominator)} case"
+                )
+            else:
+                self.lbl_q_answer.setText(f"{fmt_int(flt.matching_case_count)} case")
+                self.lbl_q_pct.setText(f"{fmt_num(flt.matching_percentage, p)}%")
+                self.lbl_q_badge.setText(
+                    f"{fmt_int(flt.matching_case_count)} dari {fmt_int(flt.total_cases_denominator)} case"
+                )
             self.lbl_q_dur_badge.setText(f"Rata-rata {fmt_num(flt.mean_duration_days, p)} hari")
             self.lbl_q_dur_badge.setVisible(True)
             self.lbl_q_rule.setText(flt.rule_description)
+
+            if flt.rule_type == "activity_pattern":
+                if flt.matched_activities:
+                    shown = flt.matched_activities[:10]
+                    extra = (
+                        f" (+{len(flt.matched_activities) - 10} lainnya)"
+                        if len(flt.matched_activities) > 10
+                        else ""
+                    )
+                    self.lbl_q_subnote.setText(f"Aktivitas cocok: {', '.join(shown)}{extra}")
+                else:
+                    self.lbl_q_subnote.setText("Tidak ada aktivitas yang cocok dengan pola pada log aktif.")
+                self.lbl_q_subnote.setVisible(True)
+            elif flt.rule_type == "lifecycle" and flt.highlight_lifecycles:
+                self.lbl_q_subnote.setText(f"Lifecycle terpilih/disorot: {', '.join(flt.highlight_lifecycles)}")
+                self.lbl_q_subnote.setVisible(True)
+
             df_src = flt.case_summary_df
             if not df_src.empty:
                 raw_ids = df_src["case_id"].astype(str).tolist()
@@ -5579,10 +5840,22 @@ class MainWindow(QMainWindow):
 
         ev_list = events_df.to_dict(orient="records")
         if code == "custom" and self._custom_filter_result is not None:
-            hl_acts = {self._custom_filter_result.highlight_activity_a}
-            if self._custom_filter_result.highlight_activity_b:
-                hl_acts.add(self._custom_filter_result.highlight_activity_b)
-            hl_indices = [i for i, ev in enumerate(ev_list) if str(ev.get("concept:name", "")).strip() in hl_acts]
+            flt = self._custom_filter_result
+            if flt.rule_type == "activity_pattern":
+                hl_acts = set(flt.highlight_activities)
+                hl_indices = [i for i, ev in enumerate(ev_list) if str(ev.get("concept:name", "")).strip() in hl_acts]
+            elif flt.rule_type == "lifecycle":
+                hl_lcs = set(flt.highlight_lifecycles)
+                hl_indices = [
+                    i
+                    for i, ev in enumerate(ev_list)
+                    if str(ev.get("lifecycle:transition", "")).strip().lower() in hl_lcs
+                ]
+            else:
+                hl_acts = {flt.highlight_activity_a}
+                if flt.highlight_activity_b:
+                    hl_acts.add(flt.highlight_activity_b)
+                hl_indices = [i for i, ev in enumerate(ev_list) if str(ev.get("concept:name", "")).strip() in hl_acts]
         else:
             hl_indices = self._compute_highlight_indices(ev_list, code, has_lifecycle=b.report.has_lifecycle)
 
@@ -6495,6 +6768,7 @@ class MainWindow(QMainWindow):
         if not keep_original_bundle:
             self._is_filtered_run = False
             self.active_filter_desc = ""
+            self._active_filter_steps = []
             if hasattr(self, "filter_banner"):
                 self.filter_banner.setVisible(False)
         self._reset_discovery_state("Menunggu pemuatan event log selesai...")
@@ -6540,9 +6814,16 @@ class MainWindow(QMainWindow):
             self.filter_banner.setVisible(False)
         else:
             orig_cases = self._original_bundle.overview.total_cases if self._original_bundle else bundle.overview.total_cases
-            self.lbl_filter_banner.setText(
-                f"Filter aktif: {self.active_filter_desc} (Menampilkan {fmt_int(bundle.overview.total_cases)} dari {fmt_int(orig_cases)} case)"
+            orig_events = self._original_bundle.overview.total_events if self._original_bundle else bundle.overview.total_events
+            step_cnt = len(self._active_filter_steps)
+            step_prefix = f"Filter aktif ({step_cnt} lapis)" if step_cnt > 1 else "Filter aktif"
+            banner_txt = (
+                f"{step_prefix}: {self.active_filter_desc} "
+                f"(Menampilkan {fmt_int(bundle.overview.total_cases)}/{fmt_int(orig_cases)} case • "
+                f"{fmt_int(bundle.overview.total_events)}/{fmt_int(orig_events)} event)"
             )
+            self.lbl_filter_banner.setText(banner_txt)
+            self.lbl_filter_banner.setToolTip(banner_txt)
             self.filter_banner.setVisible(True)
         rep = bundle.report
         ov = bundle.overview
