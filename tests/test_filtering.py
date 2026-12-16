@@ -421,7 +421,7 @@ def test_gui_activity_pattern_and_lifecycle_filtering_integration(synthetic_ctx,
         win._on_analysis_finished(bundle)
         app.processEvents()
 
-        assert win.cmb_custom_rule.count() == 13
+        assert win.cmb_custom_rule.count() == 14
         win._set_active_tab(2)
         win._select_stats_view(3)
 
