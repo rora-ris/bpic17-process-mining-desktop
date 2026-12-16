@@ -1,3 +1,3 @@
-"""BPIC17 Event Log Desktop Analyzer package."""
+"""Process Mining Event Log Desktop Analyzer package."""
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"

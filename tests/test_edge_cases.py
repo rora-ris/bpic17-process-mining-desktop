@@ -18,9 +18,9 @@ from src.synthetic import generate_synthetic_xes_file
 
 
 @pytest.fixture(scope="module")
-def synthetic_context():
-    """Generates the synthetic XES log file and loads it through PM4Py."""
-    out_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+def synthetic_context(tmp_path_factory):
+    """Generates the synthetic XES log file in a temp folder and loads it through PM4Py."""
+    out_dir = str(tmp_path_factory.mktemp("edge_cases"))
     xes_path = os.path.join(out_dir, "synthetic_edge_cases.xes")
     generate_synthetic_xes_file(xes_path)
     ctx, report = load_and_validate_xes(xes_path)

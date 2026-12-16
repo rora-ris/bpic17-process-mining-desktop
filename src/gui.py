@@ -2664,7 +2664,7 @@ class AboutDialog(QDialog):
         desc = QLabel(
             "Aplikasi Desktop Process Mining General-Purpose berbasis Python & PM4Py "
             "untuk eksplorasi event log XES, analisis Bab 11 FBPM (BPIC17), serta "
-            "Process Discovery (Alpha Miner & Inductive Miner), pemeriksaan soundness, "
+            "Process Discovery (Alpha Miner, Inductive Miner, & Heuristics Miner), pemeriksaan soundness, "
             "dan evaluasi kualitas model (Exercise 11.10 / Sepsis Cases)."
         )
         desc.setWordWrap(True)
