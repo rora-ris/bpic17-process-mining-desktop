@@ -143,6 +143,7 @@ from .discovery import (
 from .exporter import (
     build_summary_dataframe,
     export_all_to_directory,
+    export_context_to_xes,
     export_discovery_metrics_csv,
     generate_html_report,
     get_export_target_dataframe,
@@ -3035,6 +3036,14 @@ class ExportDialog(QDialog):
         )
         layout.addWidget(self.row_3)
 
+        self.r4 = QRadioButton("Event log atau sublog aktif (XES)")
+        self.btn_group.addButton(self.r4, 4)
+        self.row_4 = _ExportOptionRow(
+            self.r4,
+            "Satu berkas XES (.xes atau .xes.gz) berisi event dan atribut dari log atau subset yang sedang aktif.",
+        )
+        layout.addWidget(self.row_4)
+
         layout.addSpacing(8)
 
         btn_row = QHBoxLayout()
@@ -3070,6 +3079,7 @@ class ExportDialog(QDialog):
         self.row_1.set_selected(choice == 1)
         self.row_2.set_selected(choice == 2)
         self.row_3.set_selected(choice == 3)
+        self.row_4.set_selected(choice == 4)
 
         if choice == 1:
             self.btn_save.setText("Simpan CSV...")
@@ -3080,6 +3090,8 @@ class ExportDialog(QDialog):
                 self.btn_save.setText("Simpan CSV...")
         elif choice == 3:
             self.btn_save.setText("Simpan HTML...")
+        elif choice == 4:
+            self.btn_save.setText("Simpan XES...")
 
     def get_selected_option(self) -> int:
         return self.btn_group.checkedId()
@@ -5419,6 +5431,10 @@ class MainWindow(QMainWindow):
         btn_csv.clicked.connect(lambda: self._export_table_csv(self.table_query_cases, self.selected_query_code))
         act_row.addWidget(btn_csv)
 
+        self.btn_export_filter_xes = QPushButton("Ekspor XES hasil ini")
+        self.btn_export_filter_xes.clicked.connect(self._export_current_filter_xes)
+        act_row.addWidget(self.btn_export_filter_xes)
+
         self.btn_apply_active_filter = QPushButton("Terapkan ke Log Aktif")
         self.btn_apply_active_filter.setStyleSheet(
             f"QPushButton {{ background-color: {NAVY}; color: #FFFFFF; border: none; border-radius: 8px; padding: 6px 14px; font-weight: 600; }}"
@@ -6467,6 +6483,67 @@ class MainWindow(QMainWindow):
         if label == "custom" and getattr(self, "_custom_filter_result", None) is not None:
             return self._custom_filter_result.case_summary_df
         return None
+
+    def _build_current_filter_sublog_context(self) -> Optional[EventLogContext]:
+        b = self.bundle
+        if not b:
+            return None
+        flt = self._custom_filter_result
+        if flt is not None and flt.filter_level == "event" and flt.event_mask is not None:
+            if flt.matching_event_count <= 0:
+                return None
+            return build_filtered_event_context(b.context, flt.event_mask, flt.rule_description)
+        ids = getattr(self, "_raw_ids_query", [])
+        if not ids:
+            return None
+        return build_filtered_context(b.context, ids, self.lbl_q_rule.text())
+
+    def _suggest_filter_xes_filename(self) -> str:
+        b = self.bundle
+        if not b:
+            return "sublog_filtered.xes"
+        raw_name = b.report.file_name or "event_log.xes"
+        stem = raw_name[:-7] if raw_name.lower().endswith(".xes.gz") else os.path.splitext(raw_name)[0]
+        r_type = str(self.cmb_custom_rule.currentData() or "filtered")
+        if r_type == "activity_pattern":
+            pat = re.sub(r"[^a-zA-Z0-9_-]+", "", self.txt_custom_act_pattern.text().strip()).strip("_")
+            if pat:
+                if "bpi_challenge_2012" in stem.lower() and pat.upper() == "A":
+                    return "BPIC2012_A.xes"
+                return f"{stem}_{pat}.xes"
+        safe_rule = re.sub(r"[^a-zA-Z0-9_-]+", "_", r_type).strip("_") or "filtered"
+        return f"{stem}_{safe_rule}.xes"
+
+    def _export_current_filter_xes(self) -> None:
+        if not self.bundle:
+            QMessageBox.warning(self, "Belum Ada Hasil", "Silakan muat berkas XES terlebih dahulu.")
+            return
+        sub_ctx = self._build_current_filter_sublog_context()
+        if sub_ctx is None or sub_ctx.df.empty:
+            QMessageBox.information(
+                self,
+                "Filter Kosong",
+                "Tidak ada event atau case yang cocok untuk diekspor ke berkas XES.",
+            )
+            return
+        default_name = self._suggest_filter_xes_filename()
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Simpan Sublog XES",
+            default_name,
+            "XES Files (*.xes *.xes.gz)",
+        )
+        if not path:
+            return
+        try:
+            saved_path = export_context_to_xes(path, sub_ctx)
+            QMessageBox.information(
+                self,
+                "Ekspor XES Berhasil",
+                f"Sublog XES ({sub_ctx.report.total_cases:,} case, {sub_ctx.report.total_events:,} event) disimpan ke:\n{saved_path}",
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Ekspor XES Gagal", str(exc))
 
     def _export_table_csv(self, table_view: QTableView, label: str) -> None:
         if not self.bundle:
@@ -7581,5 +7658,19 @@ class MainWindow(QMainWindow):
                     with open(path, "w", encoding="utf-8") as f:
                         f.write(html_txt)
                     QMessageBox.information(self, "Ekspor Berhasil", f"Laporan HTML disimpan ke:\n{path}")
+
+            elif choice == 4:
+                is_subset = bool(getattr(self, "_active_filter_labels", []))
+                default_xes = f"{base_slug}_subset.xes" if is_subset else f"{base_slug}.xes"
+                path, _ = QFileDialog.getSaveFileName(
+                    self, "Simpan Event Log XES", default_xes, "XES Files (*.xes *.xes.gz)"
+                )
+                if path:
+                    saved_path = export_context_to_xes(path, b.context)
+                    QMessageBox.information(
+                        self,
+                        "Ekspor Berhasil",
+                        f"Event log XES ({b.report.total_cases:,} case, {b.report.total_events:,} event) disimpan ke:\n{saved_path}",
+                    )
         except Exception as exc:
             QMessageBox.critical(self, "Ekspor Gagal", str(exc))

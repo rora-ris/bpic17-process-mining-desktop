@@ -20,6 +20,7 @@ from src.analyzer import (
     analyze_exercise_11_22,
     analyze_overview,
     build_filtered_context,
+    build_filtered_event_context,
     compute_dfg_animation_tokens,
     compute_dfg_data,
     compute_resource_stats,
@@ -28,7 +29,12 @@ from src.analyzer import (
     evaluate_custom_filter,
 )
 from src.core import load_and_validate_xes
-from src.exporter import export_all_to_directory, get_export_target_dataframe
+from src.discovery import run_process_discovery
+from src.exporter import (
+    export_all_to_directory,
+    export_context_to_xes,
+    get_export_target_dataframe,
+)
 from src.gui import (
     AboutDialog,
     ActivityListDialog,
@@ -448,6 +454,12 @@ def test_export_dialog_options_and_target_lookup(tmp_path):
         app.processEvents()
         assert dlg.get_selected_option() == 3
         assert dlg.btn_save.text() == "Simpan HTML..."
+
+        # Clicking option 4 row switches to Option 4 (XES)
+        QTest.mouseClick(dlg.row_4, Qt.LeftButton)
+        app.processEvents()
+        assert dlg.get_selected_option() == 4
+        assert dlg.btn_save.text() == "Simpan XES..."
     finally:
         dlg.close()
 
@@ -486,3 +498,97 @@ def test_export_dialog_options_and_target_lookup(tmp_path):
 
     with pytest.raises(ValueError):
         get_export_target_dataframe("unknown_key", ctx, ov, r117, r1115, r1118, r1122)
+
+
+def test_export_context_to_xes_roundtrip_and_gui_sublog(tmp_path, monkeypatch):
+    """Verifies .xes / .xes.gz export round-trips cleanly and GUI Filter & Kueri sublog export works."""
+    app = QApplication.instance() or QApplication(sys.argv)
+    xes_src = str(tmp_path / "synthetic_src.xes")
+    generate_synthetic_xes_file(xes_src)
+    ctx, rep = load_and_validate_xes(xes_src)
+    assert rep.is_valid and ctx is not None
+
+    # Empty context should fail explicitly
+    empty_ctx = build_filtered_context(ctx, [], label="Empty")
+    with pytest.raises(ValueError):
+        export_context_to_xes(str(tmp_path / "empty.xes"), empty_ctx)
+
+    # Full context export without explicit extension appends .xes and reloads cleanly
+    out_plain = export_context_to_xes(str(tmp_path / "full_plain"), ctx)
+    assert out_plain.endswith(".xes") and os.path.exists(out_plain)
+    re_plain, rep_plain = load_and_validate_xes(out_plain)
+    assert rep_plain.is_valid and re_plain is not None
+    assert rep_plain.total_cases == rep.total_cases
+    assert rep_plain.total_events == rep.total_events
+
+    # Compressed .xes.gz round-trip + process discovery compatibility
+    out_gz = export_context_to_xes(str(tmp_path / "full_comp.xes.gz"), ctx)
+    assert out_gz.endswith(".xes.gz") and os.path.exists(out_gz)
+    re_gz, rep_gz = load_and_validate_xes(out_gz)
+    assert rep_gz.is_valid and re_gz is not None
+    assert rep_gz.total_cases == rep.total_cases
+    disc_res = run_process_discovery(re_gz, algorithm="inductive")
+    assert disc_res.num_places > 0 and disc_res.num_transitions > 0
+
+    # GUI integration: event-level filter ("activity_pattern") -> Ekspor XES hasil ini
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    ov = analyze_overview(ctx)
+    r117 = analyze_exercise_11_7(ctx)
+    r1115 = analyze_exercise_11_15(ctx)
+    r1118 = analyze_exercise_11_18(ctx, res_1115=r1115)
+    r1122 = analyze_exercise_11_22(ctx)
+    dfg = compute_dfg_data(ctx)
+    variants = compute_variants_data(ctx)
+    res_stats = compute_resource_stats(ctx)
+    tl_stats = compute_timeline_stats(ctx, variants_res=variants, resource_res=res_stats)
+    anim_tl = compute_dfg_animation_tokens(ctx)
+    tags = _compute_case_category_tags(ov, r117, r1115, r1118, r1122)
+
+    bundle = FullAnalysisBundle(
+        context=ctx,
+        report=rep,
+        overview=ov,
+        ex117=r117,
+        ex1115=r1115,
+        ex1118=r1118,
+        ex1122=r1122,
+        dfg=dfg,
+        variants=variants,
+        resource_stats=res_stats,
+        timeline_stats=tl_stats,
+        anim_timeline=anim_tl,
+        case_category_tags=tags,
+    )
+
+    win = MainWindow()
+    try:
+        win._on_analysis_finished(bundle)
+        app.processEvents()
+        assert hasattr(win, "btn_export_filter_xes")
+        win._open_filter_workbench()
+
+        idx_pat = win.cmb_custom_rule.findData("activity_pattern")
+        assert idx_pat >= 0
+        win.cmb_custom_rule.setCurrentIndex(idx_pat)
+        win.txt_custom_act_pattern.setText("O_")
+        idx_keep = win.cmb_filter_scope.findData("keep_events")
+        assert idx_keep >= 0
+        win.cmb_filter_scope.setCurrentIndex(idx_keep)
+        win._run_custom_filter()
+
+        sub_out = str(tmp_path / "sublog_O.xes")
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kwargs: (sub_out, "XES Files (*.xes *.xes.gz)"))
+        info_calls = []
+        monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: info_calls.append(args))
+
+        win._export_current_filter_xes()
+        assert os.path.exists(sub_out)
+        assert len(info_calls) == 1
+
+        sub_ctx, sub_rep = load_and_validate_xes(sub_out)
+        assert sub_rep.is_valid and sub_ctx is not None
+        assert sub_rep.total_cases > 0 and sub_rep.total_events > 0
+        assert all(str(act).startswith("O_") for act in sub_ctx.df["concept:name"])
+    finally:
+        win.close()

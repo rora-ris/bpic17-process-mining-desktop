@@ -406,3 +406,28 @@ def export_discovery_metrics_csv(path: str, result: "DiscoveryRunResult") -> str
     df = build_discovery_metrics_dataframe(result)
     df.to_csv(path, index=False, encoding="utf-8-sig")
     return path
+
+
+def export_context_to_xes(path: str, ctx: EventLogContext) -> str:
+    """Exports an EventLogContext (full log or filtered sublog) to a valid .xes or .xes.gz file."""
+    if ctx is None or ctx.df is None or ctx.df.empty:
+        raise ValueError("Event log kosong; tidak ada event yang dapat diekspor ke XES.")
+
+    target_path = str(path).strip()
+    if not target_path:
+        raise ValueError("Path tujuan ekspor XES tidak boleh kosong.")
+    low = target_path.lower()
+    if not (low.endswith(".xes") or low.endswith(".xes.gz")):
+        target_path = f"{target_path}.xes"
+
+    out_dir = os.path.dirname(os.path.abspath(target_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    import pm4py
+
+    drop_cols = [col for col in ("_event_idx", "_trace_pos") if col in ctx.df.columns]
+    clean_df = ctx.df.drop(columns=drop_cols).copy()
+    case_key = "case:concept:name"
+    pm4py.write_xes(clean_df, target_path, case_id_key=case_key)
+    return target_path
