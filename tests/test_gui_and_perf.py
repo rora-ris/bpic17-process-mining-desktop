@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pandas as pd
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -300,6 +300,24 @@ def test_gui_mainwindow_integration_and_export(tmp_path):
         win.spn_custom_min.setValue(2)
         win._run_custom_filter()
         assert win.table_query_cases.model().rowCount() == 1
+
+        # Custom Filter: Flexible timeframe filter uses local XES dates and reports later events
+        win.cmb_custom_rule.setCurrentIndex(7)
+        assert not win.date_custom_from.isHidden()
+        assert not win.cmb_time_mode.isHidden()
+        assert not win.cmb_time_month.isHidden()
+        assert win.cmb_time_month.count() >= 2
+        win.cmb_time_month.setCurrentIndex(1)
+        assert win.cmb_time_month.currentData() is not None
+        start_dates = list(ctx.case_start_local_dates.values())
+        first_date = min(start_dates)
+        last_date = max(start_dates)
+        win.date_custom_from.setDate(QDate(first_date.year, first_date.month, first_date.day))
+        win.date_custom_to.setDate(QDate(last_date.year, last_date.month, last_date.day))
+        win._run_custom_filter()
+        assert win.table_query_cases.model().rowCount() == ctx.report.total_cases
+        assert not win.lbl_q_subnote.isHidden()
+        assert "event setelah" in win.lbl_q_subnote.text()
 
         flt_res = evaluate_custom_filter(ctx, "endpoint", "O_Cancelled")
         assert flt_res.matching_case_count == 2

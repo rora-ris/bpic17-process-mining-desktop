@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import gzip
 import os
 import shutil
 import sys
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from datetime import date
 from importlib import metadata as importlib_metadata
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -61,6 +64,83 @@ def is_valid_activity(val: Any) -> bool:
     return True
 
 
+def _extract_xes_local_case_dates(
+    file_path: str,
+) -> Tuple[Dict[str, date], Dict[str, date], Dict[str, date]]:
+    """Reads per-trace calendar dates exactly as written in the XES file (original time zone).
+
+    PM4Py normalises every timestamp to UTC, which can shift an event across a day or month
+    boundary (e.g. ``2011-11-01T00:30+01:00`` becomes ``2011-10-31T23:30Z``). The date part of
+    the raw ``time:timestamp`` literal is the local calendar date of the source system, so it is
+    read directly from the XML.
+
+    Returns three dictionaries keyed by case ID:
+      - start:    local date of the FIRST event in trace order (``Case start``),
+      - earliest: smallest local event date in the trace,
+      - latest:   largest local event date in the trace.
+    """
+    opener = gzip.open if file_path.lower().endswith(".gz") else open
+    case_start_dates: Dict[str, date] = {}
+    case_earliest_dates: Dict[str, date] = {}
+    case_latest_dates: Dict[str, date] = {}
+    in_trace = False
+    in_event = False
+    case_id: Optional[str] = None
+    event_index = -1
+    first_event_date: Optional[date] = None
+    earliest_event_date: Optional[date] = None
+    latest_event_date: Optional[date] = None
+
+    with opener(file_path, "rb") as source:
+        for action, element in ET.iterparse(source, events=("start", "end")):
+            tag = element.tag.rsplit("}", 1)[-1]
+            if action == "start":
+                if tag == "trace":
+                    in_trace = True
+                    in_event = False
+                    case_id = None
+                    event_index = -1
+                    first_event_date = None
+                    earliest_event_date = None
+                    latest_event_date = None
+                elif in_trace and tag == "event":
+                    in_event = True
+                    event_index += 1
+                continue
+
+            if in_trace:
+                key = element.attrib.get("key")
+                if tag == "event":
+                    in_event = False
+                elif (
+                    not in_event
+                    and tag in {"string", "id"}
+                    and key == "concept:name"
+                    and case_id is None
+                ):
+                    value = element.attrib.get("value")
+                    case_id = str(value).strip() if value is not None else None
+                elif in_event and tag == "date" and key == "time:timestamp":
+                    value = element.attrib.get("value", "").strip()
+                    event_date = date.fromisoformat(value[:10])
+                    if event_index == 0 and first_event_date is None:
+                        first_event_date = event_date
+                    if earliest_event_date is None or event_date < earliest_event_date:
+                        earliest_event_date = event_date
+                    if latest_event_date is None or event_date > latest_event_date:
+                        latest_event_date = event_date
+                elif tag == "trace":
+                    if case_id and first_event_date is not None and latest_event_date is not None:
+                        case_start_dates[case_id] = first_event_date
+                        case_earliest_dates[case_id] = earliest_event_date or first_event_date
+                        case_latest_dates[case_id] = latest_event_date
+                    in_trace = False
+
+                element.clear()
+
+    return case_start_dates, case_earliest_dates, case_latest_dates
+
+
 @dataclass
 class ValidationReport:
     """Represents validation results of an imported XES event log."""
@@ -100,9 +180,16 @@ class EventLogContext:
         ends: Optional[np.ndarray] = None,
         counts: Optional[np.ndarray] = None,
         has_non_chrono: bool = False,
+        case_start_local_dates: Optional[Dict[str, date]] = None,
+        case_latest_local_dates: Optional[Dict[str, date]] = None,
+        case_earliest_local_dates: Optional[Dict[str, date]] = None,
     ):
         self.df = df
         self.report = report
+        # Local calendar dates in the original XES time zone (see _extract_xes_local_case_dates)
+        self.case_start_local_dates = dict(case_start_local_dates or {})
+        self.case_latest_local_dates = dict(case_latest_local_dates or {})
+        self.case_earliest_local_dates = dict(case_earliest_local_dates or {})
         self._case_indices: Optional[Dict[str, np.ndarray]] = None
         self._case_slices: Optional[Dict[str, Tuple[int, int]]] = None
 
@@ -271,6 +358,77 @@ class EventLogContext:
                 ]
             )
         return pd.DataFrame(rows)
+
+    def get_case_local_date_frame(self) -> pd.DataFrame:
+        """Returns per-case local calendar dates (original XES time zone) for time filtering.
+
+        Columns (``datetime64[ns]`` normalised to midnight, index = case ID):
+          - ``start_date``:    date of the first event in trace order,
+          - ``earliest_date``: earliest event date in the case,
+          - ``latest_date``:   latest event date in the case,
+          - ``uses_utc_fallback``: True if the original local dates could not be read.
+        Cases whose original local dates are unavailable fall back to UTC dates.
+        """
+        cached = getattr(self, "_local_date_frame", None)
+        if cached is not None:
+            return cached
+
+        cs = self.case_summary_df
+        case_ids = [str(x) for x in cs.index]
+        if not case_ids:
+            empty = pd.DataFrame(
+                {
+                    "start_date": pd.Series(dtype="datetime64[ns]"),
+                    "earliest_date": pd.Series(dtype="datetime64[ns]"),
+                    "latest_date": pd.Series(dtype="datetime64[ns]"),
+                    "uses_utc_fallback": pd.Series(dtype=bool),
+                }
+            )
+            self._local_date_frame = empty
+            return empty
+
+        def _to_day(values: Any) -> pd.Series:
+            return pd.Series(pd.to_datetime(list(values)), index=case_ids).dt.normalize()
+
+        start_local = [self.case_start_local_dates.get(cid) for cid in case_ids]
+        missing = np.array([d is None for d in start_local], dtype=bool)
+
+        if missing.any():
+            utc_start = pd.to_datetime(cs["start_timestamp"], utc=True).dt.tz_convert(None).dt.normalize()
+            grp = self.df.groupby("case:concept:name", sort=False)["time:timestamp"]
+            utc_min = grp.min().dt.tz_convert(None).dt.normalize()
+            utc_max = grp.max().dt.tz_convert(None).dt.normalize()
+            utc_min.index = utc_min.index.astype(str)
+            utc_max.index = utc_max.index.astype(str)
+            utc_start.index = case_ids
+        else:
+            utc_start = utc_min = utc_max = None
+
+        def _pick(local_map: Dict[str, date], fallback: Optional[pd.Series]) -> pd.Series:
+            vals: List[Any] = []
+            for cid in case_ids:
+                d = local_map.get(cid)
+                if d is None and fallback is not None:
+                    d = fallback.get(cid)
+                vals.append(d)
+            return _to_day(vals)
+
+        frame = pd.DataFrame(
+            {
+                "start_date": _pick(self.case_start_local_dates, utc_start),
+                "earliest_date": _pick(
+                    self.case_earliest_local_dates or self.case_start_local_dates, utc_min
+                ),
+                "latest_date": _pick(self.case_latest_local_dates, utc_max),
+                "uses_utc_fallback": missing,
+            },
+            index=case_ids,
+        )
+        # Guard: earliest can never be later than the trace-order start date
+        frame["earliest_date"] = frame[["earliest_date", "start_date"]].min(axis=1)
+        frame["latest_date"] = frame[["latest_date", "start_date"]].max(axis=1)
+        self._local_date_frame = frame
+        return frame
 
     def get_case_events(self, case_id: str) -> pd.DataFrame:
         """Returns all events belonging to a specific case ID in exact trace order."""
@@ -606,6 +764,27 @@ def load_and_validate_xes(
                 "Atribut 'org:resource' tidak tersedia di file XES ini; analisis same-resource (Exercise 11.18) tidak akan menemukan resource yang valid."
             )
 
+    case_start_local_dates: Dict[str, date] = {}
+    case_earliest_local_dates: Dict[str, date] = {}
+    case_latest_local_dates: Dict[str, date] = {}
+    if progress_callback:
+        progress_callback("Mempertahankan tanggal lokal asli dari XES...")
+    try:
+        (
+            case_start_local_dates,
+            case_earliest_local_dates,
+            case_latest_local_dates,
+        ) = _extract_xes_local_case_dates(file_path)
+        missing_local_dates = len(case_uniques) - len(case_start_local_dates)
+        if missing_local_dates:
+            warnings.append(
+                f"Tanggal lokal asli tidak terbaca untuk {missing_local_dates} case; filter waktu memakai tanggal UTC sebagai fallback untuk case tersebut."
+            )
+    except (OSError, ET.ParseError, ValueError) as exc:
+        warnings.append(
+            f"Tanggal lokal asli dari XES tidak dapat dipertahankan ({exc}); filter waktu memakai tanggal UTC."
+        )
+
     has_offer = "OfferID" in cols
     internal_cols = {"case:concept:name", "concept:name", "time:timestamp", "_event_idx", "_trace_pos"}
     detected_trace_attrs = [
@@ -654,5 +833,8 @@ def load_and_validate_xes(
         ends=ends,
         counts=counts,
         has_non_chrono=has_non_chrono,
+        case_start_local_dates=case_start_local_dates,
+        case_latest_local_dates=case_latest_local_dates,
+        case_earliest_local_dates=case_earliest_local_dates,
     )
     return context, report

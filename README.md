@@ -10,7 +10,7 @@ Antarmuka mengadopsi tata letak **5-Tab Light Mode** (*Fluxicon Disco-aligned + 
 
 1. **Tab `Data` — Impor, Validasi XES, Overview & Statistika Dasar (F01, F02 & F08)**
    - Mengimpor event log `.xes` / `.xes.gz` secara *asynchronous* menggunakan `pm4py.read_xes` (diakselerasi `r4pm` / `rustxes`) di *worker thread* (`QThread`) agar antarmuka tetap responsif (*non-blocking UI*).
-   - Memvalidasi atribut wajib (`case:concept:name`, `concept:name`, `time:timestamp`) dan mendeteksi atribut opsional (`lifecycle:transition`, `org:resource`, `org:group`, `OfferID`, serta atribut domain seperti `Diagnose`, `Age`, `CRP`) dengan indikator *chip* status dan banner peringatan apabila ada timestamp tidak kronologis atau atribut kosong.
+   - Memvalidasi atribut wajib (`case:concept:name`, `concept:name`, `time:timestamp`), mempertahankan tanggal kalender lokal asli dari file XES (zona waktu sumber) untuk filter waktu, dan mendeteksi atribut opsional (`lifecycle:transition`, `org:resource`, `org:group`, `OfferID`, serta atribut domain seperti `Diagnose`, `Age`, `CRP`).
    - Menampilkan 5 kartu ringkasan (`Case`, `Event`, `Aktivitas`, `Resource unik`, `Rata-rata durasi`), grafik top 5 aktivitas (`Lihat semua ... aktivitas`), distribusi *lifecycle*, statistik durasi (`Minimum`, `Median`, `Maksimum`, `Simpangan baku`, `Rentang waktu`) dengan tombol satuan `Hari` / `Jam` / `Detik` dan ketelitian global (`2 desimal` / `4 desimal`), histogram sebaran durasi batas 45 hari (*Fast vs Slow Cases*), serta dialog **Daftar case dan durasi** dan **Rincian Fast vs Slow**.
 2. **Tab `Map` — Directly-Follows Graph (DFG) Waterfall & Animasi Proses**
    - Merender peta proses DFG interaktif (`DfgGraphicsView`) dengan tata letak *waterfall* berarah, kontrol `Zoom`, `Fit`, `100%`, kotak pencarian aktivitas, serta klik node untuk menampilkan rincian atau langsung menyaring aktivitas ke log aktif.
@@ -18,7 +18,7 @@ Antarmuka mengadopsi tata letak **5-Tab Light Mode** (*Fluxicon Disco-aligned + 
 3. **Tab `Statistics` — Ringkasan Global, Aktivitas, Resource & Filter Kustom (F03–F06)**
    - **`Ringkasan`**: 6 pilihan grafik (`Event dari waktu ke waktu`, `Case aktif per waktu`, `Varian case`, `Event per case`, `Durasi case`, `Utilisasi resource`), panel KPI kanan, dan tabel `Cases` / `Variants` interaktif.
    - **`Aktivitas` & `Resource`**: Tabel kelas aktivitas dan beban kerja resource dengan pencarian instan dan *inline proportional bar*.
-   - **`Filter & Kueri`**: Bilah filter kustom responsif (`FlowLayout`) dengan **9 aturan filter**:
+   - **`Filter & Kueri`**: Bilah filter kustom responsif (`FlowLayout`) terintegrasi dengan **13 aturan filter** serta panel **Statistik case aktivitas** dinamis pada subset aktif:
      1. `Contains Activity`
      2. `Endpoint Activity (Akhir Trace)`
      3. `Repeated Activity (>= N kali)`
@@ -26,8 +26,12 @@ Antarmuka mengadopsi tata letak **5-Tab Light Mode** (*Fluxicon Disco-aligned + 
      5. `Eventually Follows (A -> B)`
      6. `Performance (Durasi Hari)`
      7. `Top Varian (Variation)`
-     8. `Activity Filter (Custom String)` — mendukung multi-kata kunci dipisahkan koma dan mode `Starts with`, `Contains`, `Ends with`, `Exact`, serta `Regex` dengan opsi `Peka huruf`
-     9. `Lifecycle Filter` — daftar *chip* nilai `lifecycle:transition` yang diambil dinamis dari dataset aktif beserta jumlah event-nya (`Pilih Semua` / `Kosongkan`)
+     8. `Activity Filter (Custom String)` — multi-kata kunci dipisahkan koma dengan mode `Starts with`, `Contains`, `Ends with`, `Exact`, dan `Regex` (`Peka huruf`)
+     9. `Lifecycle Filter` — daftar *chip* nilai `lifecycle:transition` dinamis dari dataset aktif beserta jumlah event-nya (`Pilih Semua` / `Kosongkan`)
+     10. `Startpoint Activity (Awal Trace)`
+     11. `Varian Tertentu (Variation)`
+     12. `Startpoint + Endpoint (AND)`
+     13. `Rentang Waktu Case (Timeframe)` — mode `Dimulai dalam rentang`, `Selesai dalam rentang`, `Seluruhnya dalam rentang`, dan `Beririsan dengan rentang` lengkap dengan preset bulan dan tanggal lokal asli XES
    - Filter `Activity` dan `Lifecycle` mendukung cakupan `Simpan event cocok`, `Kecualikan event cocok`, dan `Simpan case yang memuat`, disertai tabel bukti, `StripAlur`, `Ekspor CSV hasil ini`, serta tombol **`Terapkan ke Log Aktif`** (*stackable* lintas tab termasuk `Map`, `Cases`, dan `Discovery`).
 4. **Tab `Cases` — Eksplorasi 3-Panel Varian & Jejak Kasus (F07)**
    - Panel kiri daftar `Variants`, panel tengah pencarian `Case ID` (*debounce* `180 ms`) + dropdown kelompok filter Bab 11 (`11.7 C`, `11.7 D`, `11.7 E`, `11.15`, `11.18`, `11.22`), serta panel kanan `CaseTimelineStripWidget` dan switcher **`Graph` | `Table`** dengan opsi detail atribut dinamis (`Offer ID` & `Event ID` pada BPIC17, atau atribut domain seperti `org:group`, `Diagnose`, `CRP` pada Sepsis).
@@ -146,7 +150,7 @@ Seluruh **36 pengujian unit dan integrasi** pada 5 berkas uji di [`tests/`](test
 1. **Buka & Muat Dataset**: Jalankan `python main.py`, lalu klik tombol **Ganti data ▾** pada header dan pilih **Impor Berkas XES (.xes / .xes.gz)...** untuk memilih berkas `.xes` / `.xes.gz` dari folder `data/` (atau jalankan langsung lewat flag `--sepsis` / `--file` / `--synthetic`).
 2. **Periksa Validasi & Overview (Tab `Data`)**: Amati badge `✓ Valid`, 5 kartu ringkasan, *chip* atribut (`Case ID`, `concept:name`, `timestamp`, `lifecycle`, `resource`, `org:group`), daftar atribut tambahan, distribusi aktivitas dan *lifecycle*, serta statistik durasi & histogram 45 hari.
 3. **Eksplorasi Peta Proses (Tab `Map`)**: Gunakan slider `Aktivitas` dan `Jalur`, ganti mode `Frekuensi` / `Performa`, klik node aktivitas untuk memfokuskan kasus, atau putar **▶ Animasi** aliran token.
-4. **Analisis & Penyaringan Kustom (Tab `Statistics`)**: Lihat grafik global (`Ringkasan`), tabel kelas aktivitas (`Aktivitas`), beban kerja (`Resource`), atau jalankan filter Bab 11 serta filter kustom `Activity Filter` / `Lifecycle Filter` di **`Filter & Kueri`**, lalu klik **`Terapkan ke Log Aktif`** bila ingin menyaring seluruh tab (termasuk `Discovery`) secara bertumpuk.
+4. **Analisis & Penyaringan Kustom (Tab `Statistics`)**: Lihat grafik global (`Ringkasan`), tabel kelas aktivitas (`Aktivitas`), beban kerja (`Resource`), atau jalankan filter kustom (`Activity Filter`, `Lifecycle Filter`, `Startpoint + Endpoint`, `Varian Tertentu`, serta **`Rentang Waktu Case (Timeframe)`** dengan tanggal lokal XES) di **`Filter & Kueri`**, lalu klik **`Terapkan ke Log Aktif`** bila ingin menyaring seluruh tab (termasuk `Discovery`) secara bertumpuk.
 5. **Telusuri Bukti Kasus & Ekspor (Tab `Cases` & Tombol `Ekspor`)**: Telusuri varian proses dan urutan event per kasus pada tampilan `Graph` atau `Table`, lalu gunakan modal **Ekspor** untuk menyimpan ringkasan CSV, paket 11 berkas CSV, atau laporan HTML analitis.
 6. **Jalankan Process Discovery & Evaluasi Model (Tab `Discovery`)**: Pilih algoritma (`Alpha Miner (Default)`, `Inductive Miner`, atau `Heuristics Miner`), atur parameter (`Noise threshold` / `Dependency threshold`) dan cakupan (`Seluruh log` / `Subset case`), lalu klik **`Discovery dan Evaluasi`**. Amati visualisasi Petri net (serta ekspor **PNG** / **SVG**), jumlah `Place`, `Visible transition`, `Silent transition (tau)`, `Arc`, status **Soundness**, keempat metrik kualitas (**Fitness**, **Precision**, **Generalization**, **Simplicity**), diagnostik, dan tombol **Ekspor Metrik CSV**.
 
