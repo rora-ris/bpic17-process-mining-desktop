@@ -109,7 +109,7 @@ def prepare_discovery_dataframe(
     ctx: EventLogContext,
     max_cases: Optional[int] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Builds a consistent, trace-ordered DataFrame for both Alpha and Inductive Miner.
+    """Builds a consistent, trace-ordered DataFrame for Alpha, Inductive, and Heuristics Miner.
 
     Ensures identical preprocessing and event ordering across discovery algorithms
     and quality metric evaluations.
@@ -228,14 +228,15 @@ def run_process_discovery(
     ctx: EventLogContext,
     algorithm: str = "alpha",
     noise_threshold: float = 0.0,
+    dependency_threshold: float = 0.5,
     max_cases: Optional[int] = None,
     progress_callback: Optional[Callable[[int, str], None]] = None,
 ) -> DiscoveryRunResult:
-    """Runs Alpha Miner or Inductive Miner via PM4Py on the active event log."""
+    """Runs Alpha Miner, Inductive Miner, or Heuristics Miner via PM4Py on the active event log."""
     import pm4py
 
     algo_key = algorithm.strip().lower()
-    if algo_key not in ("alpha", "inductive"):
+    if algo_key not in ("alpha", "inductive", "heuristics"):
         raise ValueError(f"Algoritma discovery tidak dikenal: {algorithm}")
 
     if progress_callback:
@@ -258,7 +259,7 @@ def run_process_discovery(
             case_id_key="case:concept:name",
         )
         disc_time = time.perf_counter() - t0
-    else:
+    elif algo_key == "inductive":
         algo_name = "Inductive Miner"
         nt = max(0.0, min(1.0, float(noise_threshold)))
         params = {"noise_threshold": nt}
@@ -268,6 +269,21 @@ def run_process_discovery(
         net, im, fm = pm4py.discover_petri_net_inductive(
             eval_df,
             noise_threshold=nt,
+            activity_key="concept:name",
+            timestamp_key="time:timestamp",
+            case_id_key="case:concept:name",
+        )
+        disc_time = time.perf_counter() - t0
+    else:
+        algo_name = "Heuristics Miner"
+        dt = max(0.0, min(1.0, float(dependency_threshold)))
+        params = {"dependency_threshold": dt}
+        if progress_callback:
+            progress_callback(45, f"Menjalankan Heuristics Miner (dependency_threshold={dt:.2f})...")
+        t0 = time.perf_counter()
+        net, im, fm = pm4py.discover_petri_net_heuristics(
+            eval_df,
+            dependency_threshold=dt,
             activity_key="concept:name",
             timestamp_key="time:timestamp",
             case_id_key="case:concept:name",
@@ -588,7 +604,8 @@ def build_metric_interpretation(result: DiscoveryRunResult) -> str:
             qual = "rendah — struktur graf cukup kompleks dengan kepadatan arc per node tinggi"
         lines.append(
             f"Simplicity ({sp.display_value(4)}): {qual} "
-            f"({result.num_places} place, {result.num_transitions} transition [{result.num_silent_transitions} tau], {result.num_arcs} arc)."
+            f"({result.num_places} place, {result.num_visible_transitions} visible transition, "
+            f"{result.num_silent_transitions} silent transition [tau], {result.num_arcs} arc)."
         )
     elif sp.status != "pending":
         lines.append(f"Simplicity (N/A): Gagal dihitung ({sp.error or 'kesalahan evaluasi'}).")

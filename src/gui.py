@@ -3182,6 +3182,7 @@ class DiscoveryWorker(QThread):
         context: Optional[EventLogContext] = None,
         algorithm: str = "alpha",
         noise_threshold: float = 0.0,
+        dependency_threshold: float = 0.5,
         max_cases: Optional[int] = None,
         existing_result: Optional[DiscoveryRunResult] = None,
     ):
@@ -3190,6 +3191,7 @@ class DiscoveryWorker(QThread):
         self.context = context
         self.algorithm = algorithm
         self.noise_threshold = noise_threshold
+        self.dependency_threshold = dependency_threshold
         self.max_cases = max_cases
         self.existing_result = existing_result
 
@@ -3202,6 +3204,7 @@ class DiscoveryWorker(QThread):
                     self.context,
                     algorithm=self.algorithm,
                     noise_threshold=self.noise_threshold,
+                    dependency_threshold=self.dependency_threshold,
                     max_cases=self.max_cases,
                     progress_callback=lambda pct, msg: self.progress_changed.emit(
                         int(pct * 0.45) if self.mode == "both" else pct, msg
@@ -3814,14 +3817,16 @@ class MainWindow(QMainWindow):
         self.cmb_disc_algo = QComboBox()
         self.cmb_disc_algo.addItem("Alpha Miner (Default)", "alpha")
         self.cmb_disc_algo.addItem("Inductive Miner", "inductive")
+        self.cmb_disc_algo.addItem("Heuristics Miner", "heuristics")
         _setup_combo_box(self.cmb_disc_algo, min_width=215)
         self.cmb_disc_algo.currentIndexChanged.connect(self._on_disc_algo_changed)
         ctrl_row.addWidget(self.cmb_disc_algo)
 
-        lbl_noise = QLabel("Noise threshold:")
-        lbl_noise.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 13px;")
-        ctrl_row.addWidget(lbl_noise)
+        self.lbl_disc_thresh = QLabel("Noise threshold:")
+        self.lbl_disc_thresh.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 13px;")
+        ctrl_row.addWidget(self.lbl_disc_thresh)
 
+        spin_css = f"background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid #CBD5E1; border-radius: 8px; padding: 4px 8px; font-size: 13px;"
         self.spn_disc_noise = QDoubleSpinBox()
         self.spn_disc_noise.setRange(0.0, 1.0)
         self.spn_disc_noise.setSingleStep(0.05)
@@ -3829,10 +3834,18 @@ class MainWindow(QMainWindow):
         self.spn_disc_noise.setValue(0.0)
         self.spn_disc_noise.setFixedWidth(78)
         self.spn_disc_noise.setEnabled(False)
-        self.spn_disc_noise.setStyleSheet(
-            f"background-color: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid #CBD5E1; border-radius: 8px; padding: 4px 8px; font-size: 13px;"
-        )
+        self.spn_disc_noise.setStyleSheet(spin_css)
         ctrl_row.addWidget(self.spn_disc_noise)
+
+        self.spn_disc_dep = QDoubleSpinBox()
+        self.spn_disc_dep.setRange(0.0, 1.0)
+        self.spn_disc_dep.setSingleStep(0.05)
+        self.spn_disc_dep.setDecimals(2)
+        self.spn_disc_dep.setValue(0.50)
+        self.spn_disc_dep.setFixedWidth(78)
+        self.spn_disc_dep.setVisible(False)
+        self.spn_disc_dep.setStyleSheet(spin_css)
+        ctrl_row.addWidget(self.spn_disc_dep)
 
         lbl_scope = QLabel("Cakupan:")
         lbl_scope.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 13px;")
@@ -3963,10 +3976,25 @@ class MainWindow(QMainWindow):
         tb_row.addWidget(self.btn_disc_export_svg)
         tp_layout.addLayout(tb_row)
 
+        pn_info_row = FlowLayout(h_spacing=8, v_spacing=6)
+        stat_pill_css = (
+            f"background-color: {BG_SURFACE_MUTED}; color: {TEXT_PRIMARY}; "
+            f"border: 1px solid {BORDER}; border-radius: 6px; padding: 3px 10px; "
+            f"font-size: 12px; font-weight: 600;"
+        )
+        self.lbl_pn_places = QLabel("Place: —")
+        self.lbl_pn_visible = QLabel("Visible transition: —")
+        self.lbl_pn_silent = QLabel("Silent transition (tau): —")
+        self.lbl_pn_arcs = QLabel("Arc: —")
+        for badge in (self.lbl_pn_places, self.lbl_pn_visible, self.lbl_pn_silent, self.lbl_pn_arcs):
+            badge.setStyleSheet(stat_pill_css)
+            pn_info_row.addWidget(badge)
+
         leg_lbl = QLabel("Legenda: Hijau = Initial, Biru tua = Final, Kotak = Aktivitas, Gelap = Tau")
         leg_lbl.setWordWrap(True)
         leg_lbl.setStyleSheet(f"background: transparent; border: none; color: {TEXT_MUTED}; font-size: 12px;")
-        tp_layout.addWidget(leg_lbl)
+        pn_info_row.addWidget(leg_lbl)
+        tp_layout.addLayout(pn_info_row)
 
         self.petri_view = PetriNetGraphicsView()
         self.petri_view.zoom_changed.connect(lambda pct: self.lbl_disc_zoom.setText(f"{pct}%"))
@@ -4042,13 +4070,31 @@ class MainWindow(QMainWindow):
         return widget
 
     def _on_disc_algo_changed(self) -> None:
-        is_im = self.cmb_disc_algo.currentData() == "inductive"
+        algo = str(self.cmb_disc_algo.currentData() or "alpha")
+        is_im = algo == "inductive"
+        is_hm = algo == "heuristics"
+        self.lbl_disc_thresh.setText("Dependency threshold:" if is_hm else "Noise threshold:")
+        self.spn_disc_noise.setVisible(not is_hm)
         self.spn_disc_noise.setEnabled(is_im)
+        self.spn_disc_dep.setVisible(is_hm)
+        self.spn_disc_dep.setEnabled(is_hm)
 
     def _on_disc_scope_changed(self) -> None:
         is_sub = self.cmb_disc_scope.currentData() == "subset"
         self.spn_disc_subset.setVisible(is_sub)
         self.spn_disc_subset.setEnabled(is_sub)
+
+    def _update_petri_stat_badges(self, res: Optional[DiscoveryRunResult]) -> None:
+        if res is None:
+            self.lbl_pn_places.setText("Place: —")
+            self.lbl_pn_visible.setText("Visible transition: —")
+            self.lbl_pn_silent.setText("Silent transition (tau): —")
+            self.lbl_pn_arcs.setText("Arc: —")
+        else:
+            self.lbl_pn_places.setText(f"Place: {fmt_int(res.num_places)}")
+            self.lbl_pn_visible.setText(f"Visible transition: {fmt_int(res.num_visible_transitions)}")
+            self.lbl_pn_silent.setText(f"Silent transition (tau): {fmt_int(res.num_silent_transitions)}")
+            self.lbl_pn_arcs.setText(f"Arc: {fmt_int(res.num_arcs)}")
 
     def _reset_discovery_state(self, message: str = "Muat berkas XES di tab Data lalu jalankan process discovery.") -> None:
         self.discovery_result = None
@@ -4057,6 +4103,7 @@ class MainWindow(QMainWindow):
         self.lbl_disc_meta.setText(message)
         self.box_disc_error.setVisible(False)
         self.lbl_disc_markings.setText("IM: — , FM: —")
+        self._update_petri_stat_badges(None)
         self.petri_view.clear_canvas("Jalankan process discovery untuk menampilkan model Petri net.")
         self.btn_disc_eval.setEnabled(False)
         self.btn_disc_export_png.setEnabled(False)
@@ -4082,7 +4129,9 @@ class MainWindow(QMainWindow):
         self.btn_disc_both.setEnabled(enabled)
         self.cmb_disc_algo.setEnabled(enabled)
         self.cmb_disc_scope.setEnabled(enabled)
-        self.spn_disc_noise.setEnabled(enabled and self.cmb_disc_algo.currentData() == "inductive")
+        algo = str(self.cmb_disc_algo.currentData() or "alpha")
+        self.spn_disc_noise.setEnabled(enabled and algo == "inductive")
+        self.spn_disc_dep.setEnabled(enabled and algo == "heuristics")
         self.spn_disc_subset.setEnabled(enabled and self.cmb_disc_scope.currentData() == "subset")
         if enabled:
             has_model = self.discovery_result is not None and self.discovery_result.net is not None
@@ -4108,6 +4157,7 @@ class MainWindow(QMainWindow):
             self.discovery_result = None
             self.petri_view.clear_canvas("Memproses process discovery...")
             self.lbl_disc_markings.setText("IM: — , FM: —")
+            self._update_petri_stat_badges(None)
             self._reset_discovery_metric_cards()
             self.txt_disc_diag.setPlainText("Sedang memproses model proses...")
         elif mode == "evaluate":
@@ -4119,6 +4169,7 @@ class MainWindow(QMainWindow):
 
         algo = str(self.cmb_disc_algo.currentData() or "alpha")
         noise = float(self.spn_disc_noise.value())
+        dep_thresh = float(self.spn_disc_dep.value())
         max_cases = int(self.spn_disc_subset.value()) if self.cmb_disc_scope.currentData() == "subset" else None
 
         self.box_disc_error.setVisible(False)
@@ -4132,6 +4183,7 @@ class MainWindow(QMainWindow):
             context=self.bundle.context,
             algorithm=algo,
             noise_threshold=noise,
+            dependency_threshold=dep_thresh,
             max_cases=max_cases,
             existing_result=self.discovery_result,
         )
@@ -4148,6 +4200,7 @@ class MainWindow(QMainWindow):
         self.discovery_result = None
         self.petri_view.clear_canvas("Proses discovery atau evaluasi gagal.")
         self.lbl_disc_markings.setText("IM: — , FM: —")
+        self._update_petri_stat_badges(None)
         self._reset_discovery_metric_cards()
         self.badge_disc_status.set_status("failed", "✕ Gagal")
         self.pbar_disc.setValue(0)
@@ -4179,21 +4232,24 @@ class MainWindow(QMainWindow):
             return
         p = 4 if self.f02_precision == 4 else 4
 
-        param_txt = (
-            "default"
-            if res.algorithm_key == "alpha"
-            else f"noise_threshold={res.parameters.get('noise_threshold', 0.0):.2f}"
-        )
+        if res.algorithm_key == "alpha":
+            param_txt = "default"
+        elif res.algorithm_key == "inductive":
+            param_txt = f"noise_threshold={res.parameters.get('noise_threshold', 0.0):.2f}"
+        else:
+            param_txt = f"dependency_threshold={res.parameters.get('dependency_threshold', 0.5):.2f}"
         eval_t_txt = (
             f", evaluasi {fmt_num(res.evaluation_time_seconds, 2)} dtk"
             if res.evaluation_time_seconds is not None
             else ""
         )
+        self._update_petri_stat_badges(res)
         self.lbl_disc_meta.setText(
             f"{res.algorithm_name} ({param_txt}), {res.subset_label}, "
             f"{fmt_int(res.evaluated_events)} event, {fmt_int(res.evaluated_activities)} aktivitas, "
             f"PM4Py {res.pm4py_version}, discovery {fmt_num(res.discovery_time_seconds, 3)} dtk{eval_t_txt}, "
-            f"{res.num_places} place, {res.num_transitions} transition ({res.num_silent_transitions} tau), {res.num_arcs} arc."
+            f"{res.num_places} place, {res.num_visible_transitions} visible transition, "
+            f"{res.num_silent_transitions} silent transition (tau), {res.num_arcs} arc."
         )
 
         # Update soundness & 4 quality metric cards
@@ -4218,7 +4274,8 @@ class MainWindow(QMainWindow):
 
         if res.evaluation_time_seconds is None and s.status == "pending":
             self.txt_disc_diag.setPlainText(
-                f"Model {res.algorithm_name} selesai ditemukan ({res.num_places} place, {res.num_transitions} transition, {res.num_arcs} arc).\n"
+                f"Model {res.algorithm_name} selesai ditemukan ({res.num_places} place, "
+                f"{res.num_visible_transitions} visible transition, {res.num_silent_transitions} silent transition [tau], {res.num_arcs} arc).\n"
                 f"Klik 'Evaluasi Model' untuk menjalankan pemeriksaan soundness dan empat metrik kualitas PM4Py."
             )
         else:
