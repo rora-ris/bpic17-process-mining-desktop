@@ -80,6 +80,7 @@ Proyek Datmin/
 │   └── test_filtering.py                      # 5 pengujian unit & integrasi Activity Filter (string/regex) & Lifecycle Filter
 ├── data/
 │   ├── BPI Challenge 2017.xes.gz              # Dataset BPIC17 (31.509 case, 1.202.267 event; diabaikan di git)
+│   ├── BPI_Challenge_2012.xes.gz              # Dataset BPIC12 (13.087 case, 262.200 event; diabaikan di git)
 │   ├── DATA.xml                               # Metadata resmi dataset BPI Challenge 2017
 │   ├── Sepsis Cases - Event Log.xes.gz        # Dataset Sepsis Cases (1.050 case, 15.214 event, Exercise 11.10; diabaikan di git)
 │   └── synthetic_edge_cases.xes               # Berkas XES log sintetis (10 case, 32 event) untuk pengujian kasus tepi
@@ -124,6 +125,9 @@ python main.py --sepsis
 
 # Dataset BPI Challenge 2017 (Bab 11 FBPM)
 python main.py --file "data/BPI Challenge 2017.xes.gz"
+
+# Dataset BPI Challenge 2012
+python main.py --file "data/BPI_Challenge_2012.xes.gz"
 
 # Log sintetis pengujian 8 skenario edge cases
 python main.py --synthetic
