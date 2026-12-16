@@ -114,6 +114,23 @@ def test_alpha_and_inductive_discovery_and_metrics_on_synthetic(synthetic_ctx, t
 
     interp = build_metric_interpretation(res_im)
     assert "Correctness" in interp and "Fitness" in interp and "Precision" in interp
+    assert "visible transition" in interp and "silent transition" in interp
+
+    # Heuristics Miner on synthetic dataset
+    res_hm = run_process_discovery(synthetic_ctx, algorithm="heuristics", dependency_threshold=0.5)
+    assert res_hm.algorithm_key == "heuristics"
+    assert res_hm.algorithm_name == "Heuristics Miner"
+    assert res_hm.parameters == {"dependency_threshold": 0.5}
+    assert res_hm.num_places > 0
+    assert res_hm.num_visible_transitions + res_hm.num_silent_transitions == res_hm.num_transitions
+    assert res_hm.num_arcs > 0
+
+    evaluate_discovered_model(res_hm)
+    assert res_hm.soundness.status in ("sound", "not_sound")
+    for metric in (res_hm.fitness, res_hm.precision, res_hm.generalization, res_hm.simplicity):
+        assert metric.status == "ok"
+        assert metric.value is not None
+        assert 0.0 <= metric.value <= 1.0
 
     csv_path = str(tmp_path / "metrics.csv")
     export_discovery_metrics_csv(csv_path, res_im)
@@ -121,6 +138,8 @@ def test_alpha_and_inductive_discovery_and_metrics_on_synthetic(synthetic_ctx, t
     df_csv = pd.read_csv(csv_path)
     assert df_csv.loc[0, "Algoritma"] == "Inductive Miner"
     assert df_csv.loc[0, "Soundness"] == "Sound"
+    assert int(df_csv.loc[0, "Visible Transitions"]) == res_im.num_visible_transitions
+    assert int(df_csv.loc[0, "Silent Transitions"]) == res_im.num_silent_transitions
 
 
 def test_metric_and_soundness_failures_display_na_not_zero(synthetic_ctx, monkeypatch):
@@ -225,14 +244,26 @@ def test_gui_process_discovery_tab_and_stale_reset(synthetic_ctx, monkeypatch):
         app.processEvents()
         assert win.windowTitle() == "Process Mining Desktop Analyzer"
 
-        res = run_process_discovery(synthetic_ctx, algorithm="inductive", noise_threshold=0.0)
-        evaluate_discovered_model(res)
-        win._on_discovery_finished(res)
-        app.processEvents()
+        assert win.cmb_disc_algo.count() == 3
+        algos = [win.cmb_disc_algo.itemData(i) for i in range(win.cmb_disc_algo.count())]
+        assert algos == ["alpha", "inductive", "heuristics"]
+        win.cmb_disc_algo.setCurrentIndex(2)
+        assert win.lbl_disc_thresh.text() == "Dependency threshold:"
+        assert win.spn_disc_dep.isEnabled()
 
-        assert win.petri_view.has_model()
-        assert win.card_disc_soundness.lbl_val.text() == "Sound"
-        assert win.card_disc_fitness.lbl_val.text() == "1,0000"
+        for algo_key in ("alpha", "inductive", "heuristics"):
+            res = run_process_discovery(synthetic_ctx, algorithm=algo_key, noise_threshold=0.0, dependency_threshold=0.5)
+            evaluate_discovered_model(res)
+            win._on_discovery_finished(res)
+            app.processEvents()
+
+            assert win.petri_view.has_model()
+            assert f"Place: {res.num_places}" == win.lbl_pn_places.text()
+            assert f"Visible transition: {res.num_visible_transitions}" == win.lbl_pn_visible.text()
+            assert f"Silent transition (tau): {res.num_silent_transitions}" == win.lbl_pn_silent.text()
+            assert f"Arc: {res.num_arcs}" == win.lbl_pn_arcs.text()
+
+        assert win.card_disc_soundness.lbl_val.text() in ("Sound", "Not Sound")
         assert win.btn_disc_eval.isEnabled()
         assert win.btn_disc_export_png.isEnabled()
         assert win.btn_disc_export_svg.isEnabled()
@@ -243,6 +274,10 @@ def test_gui_process_discovery_tab_and_stale_reset(synthetic_ctx, monkeypatch):
         app.processEvents()
         assert win.discovery_result is None
         assert not win.petri_view.has_model()
+        assert win.lbl_pn_places.text() == "Place: —"
+        assert win.lbl_pn_visible.text() == "Visible transition: —"
+        assert win.lbl_pn_silent.text() == "Silent transition (tau): —"
+        assert win.lbl_pn_arcs.text() == "Arc: —"
         assert win.card_disc_soundness.lbl_val.text() == "—"
         assert win.card_disc_fitness.lbl_val.text() == "—"
         assert not win.box_disc_error.isHidden()
@@ -290,3 +325,15 @@ def test_sepsis_real_dataset_alpha_and_inductive():
     assert res_i.precision.status == "ok" and res_i.precision.value is not None
     assert res_i.generalization.status == "ok" and res_i.generalization.value is not None
     assert res_i.simplicity.status == "ok" and res_i.simplicity.value is not None
+
+    res_h = run_process_discovery(ctx, algorithm="heuristics", dependency_threshold=0.5)
+    assert res_h.num_places > 0
+    assert res_h.num_visible_transitions > 0
+    assert res_h.num_silent_transitions >= 0
+    assert res_h.num_visible_transitions + res_h.num_silent_transitions == res_h.num_transitions
+    assert res_h.num_arcs > 0
+    evaluate_discovered_model(res_h, soundness_timeout_seconds=10.0)
+    assert res_h.fitness.status == "ok" and res_h.fitness.value is not None
+    assert res_h.precision.status == "ok" and res_h.precision.value is not None
+    assert res_h.generalization.status == "ok" and res_h.generalization.value is not None
+    assert res_h.simplicity.status == "ok" and res_h.simplicity.value is not None
