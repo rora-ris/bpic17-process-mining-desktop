@@ -259,6 +259,17 @@ class EventLogContext:
                 "case_count": c_cnt,
                 "case_pct": (c_cnt / total_cases * 100.0) if total_cases > 0 else 0.0,
             })
+        if not rows:
+            return pd.DataFrame(
+                columns=[
+                    "activity",
+                    "event_count",
+                    "complete_event_count",
+                    "event_pct",
+                    "case_count",
+                    "case_pct",
+                ]
+            )
         return pd.DataFrame(rows)
 
     def get_case_events(self, case_id: str) -> pd.DataFrame:

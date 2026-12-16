@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -12,6 +13,7 @@ from .core import (
     INVALID_RESOURCE_STRINGS,
     EventLogContext,
     ValidationReport,
+    _ensure_stripped_str,
     is_valid_activity,
     is_valid_resource,
 )
@@ -803,6 +805,13 @@ class GenericFilterResult:
     case_summary_df: pd.DataFrame
     highlight_activity_a: str = ""
     highlight_activity_b: str = ""
+    filter_level: str = "case"  # "case" or "event"
+    matching_event_count: int = 0
+    total_events_denominator: int = 0
+    matched_activities: List[str] = field(default_factory=list)
+    highlight_activities: List[str] = field(default_factory=list)
+    highlight_lifecycles: List[str] = field(default_factory=list)
+    event_mask: Optional[np.ndarray] = None
 
 
 def compute_dfg_data(ctx: EventLogContext) -> DfgResult:
@@ -1165,13 +1174,19 @@ def compute_timeline_stats(
 def evaluate_custom_filter(
     ctx: EventLogContext,
     rule_type: str,
-    activity_a: str,
+    activity_a: str = "",
     activity_b: Optional[str] = None,
     min_count: int = 2,
     complete_only: bool = True,
     min_days: float = 0.0,
     max_days: float = 99999.0,
     variants_res: Optional[VariantsResult] = None,
+    *,
+    activity_pattern: str = "",
+    activity_match_mode: str = "starts_with",
+    case_sensitive: bool = False,
+    lifecycle_values: Optional[List[str]] = None,
+    filter_scope: str = "keep_events",
 ) -> GenericFilterResult:
     """Evaluates generic interactive process filters (Disco-style Filters & Section 12).
 
@@ -1183,21 +1198,41 @@ def evaluate_custom_filter(
       - "eventually_follows": activity_a precedes activity_b at trace position i < j.
       - "performance": Case duration between min_days and max_days.
       - "top_variants": Cases belonging to top min_count most frequent variants.
+      - "activity_pattern": Custom string/regex activity filter (starts_with, contains, ends_with, exact, regex).
+      - "lifecycle": Filter by one or more dataset lifecycle:transition values.
     """
     df = ctx.df
     cs = ctx.case_summary_df
     total_cases = len(cs)
+    total_events = len(df)
     case_col = "case:concept:name"
     act_col = "concept:name"
 
-    if total_cases == 0 or (not activity_a and rule_type not in ("performance", "top_variants")):
+    if total_cases == 0 or (
+        not activity_a
+        and rule_type not in ("performance", "top_variants", "activity_pattern", "lifecycle")
+    ):
         empty_cs = cs.iloc[0:0].copy()
         empty_cs["detail_note"] = []
-        return GenericFilterResult(rule_type, "Belum ada filter", 0, total_cases, 0.0, 0.0, empty_cs)
+        return GenericFilterResult(
+            rule_type,
+            "Belum ada filter",
+            0,
+            total_cases,
+            0.0,
+            0.0,
+            empty_cs,
+            total_events_denominator=total_events,
+        )
 
     matched_ids: List[str] = []
     notes_map: Dict[str, str] = {}
     rule_desc = ""
+    filter_level = "case"
+    final_event_mask: Optional[np.ndarray] = None
+    matched_activities: List[str] = []
+    highlight_activities: List[str] = []
+    highlight_lifecycles: List[str] = []
 
     if rule_type == "contains":
         sub = df[df[act_col] == activity_a]
@@ -1292,6 +1327,221 @@ def evaluate_custom_filter(
             f"Variation Filter: Top {k_top} varian proses teratas ({len(top_names)} varian unik)."
         )
 
+    elif rule_type == "activity_pattern":
+        scope = (filter_scope or "keep_events").strip().lower()
+        filter_level = "case" if scope == "keep_cases" else "event"
+        raw_pattern = (activity_pattern if activity_pattern else activity_a).strip()
+        if not raw_pattern:
+            empty_cs = pd.DataFrame(
+                columns=["case_id", "event_count", "duration_days", "first_activity", "last_activity", "detail_note"]
+            )
+            return GenericFilterResult(
+                rule_type=rule_type,
+                rule_description="Activity Filter: Masukkan teks/pola aktivitas terlebih dahulu (contoh: A_).",
+                matching_case_count=0,
+                total_cases_denominator=total_cases,
+                matching_percentage=0.0,
+                mean_duration_days=0.0,
+                case_summary_df=empty_cs,
+                filter_level=filter_level,
+                matching_event_count=0,
+                total_events_denominator=total_events,
+            )
+
+        uniq_acts = [str(v) for v in df[act_col].dropna().unique()]
+        mode = (activity_match_mode or "starts_with").strip().lower()
+        mode_labels = {
+            "starts_with": "berawalan",
+            "contains": "mengandung",
+            "ends_with": "berakhiran",
+            "exact": "persis sama dengan",
+            "regex": "cocok regex",
+        }
+        mode_lbl = mode_labels.get(mode, mode)
+
+        if mode == "regex":
+            flags = 0 if case_sensitive else re.IGNORECASE
+            try:
+                compiled = re.compile(raw_pattern, flags)
+            except re.error as exc:
+                empty_cs = pd.DataFrame(
+                    columns=["case_id", "event_count", "duration_days", "first_activity", "last_activity", "detail_note"]
+                )
+                return GenericFilterResult(
+                    rule_type=rule_type,
+                    rule_description=f"Activity Filter: Pola regex tidak valid ({exc}).",
+                    matching_case_count=0,
+                    total_cases_denominator=total_cases,
+                    matching_percentage=0.0,
+                    mean_duration_days=0.0,
+                    case_summary_df=empty_cs,
+                    filter_level=filter_level,
+                    matching_event_count=0,
+                    total_events_denominator=total_events,
+                )
+            matched_activities = sorted(a for a in uniq_acts if compiled.search(a))
+        else:
+            terms = [t.strip() for t in raw_pattern.split(",") if t.strip()]
+            terms_cmp = terms if case_sensitive else [t.lower() for t in terms]
+
+            def _act_matches(act_name: str) -> bool:
+                a_cmp = act_name if case_sensitive else act_name.lower()
+                if mode == "starts_with":
+                    return any(a_cmp.startswith(t) for t in terms_cmp)
+                if mode == "contains":
+                    return any(t in a_cmp for t in terms_cmp)
+                if mode == "ends_with":
+                    return any(a_cmp.endswith(t) for t in terms_cmp)
+                if mode == "exact":
+                    return any(a_cmp == t for t in terms_cmp)
+                return any(a_cmp.startswith(t) for t in terms_cmp)
+
+            matched_activities = sorted(a for a in uniq_acts if _act_matches(a))
+
+        raw_match_mask = (
+            df[act_col].isin(matched_activities).to_numpy(dtype=bool)
+            if matched_activities
+            else np.zeros(total_events, dtype=bool)
+        )
+        total_ev_per_case = df.groupby(case_col, sort=False).size()
+
+        if scope == "exclude_events":
+            final_event_mask = ~raw_match_mask
+            kept_df = df.loc[final_event_mask]
+            kept_counts = kept_df.groupby(case_col, sort=False).size()
+            matched_ids = [str(x) for x in kept_counts.index.tolist()]
+            notes_map = {
+                str(cid): f"{int(cnt)}/{int(total_ev_per_case.get(cid, cnt))} event tersisa"
+                for cid, cnt in kept_counts.items()
+            }
+            matched_set = set(matched_activities)
+            highlight_activities = sorted(a for a in uniq_acts if a not in matched_set)
+            scope_lbl = "Kecualikan event cocok"
+        elif scope == "keep_cases":
+            final_event_mask = None
+            matched_df = df.loc[raw_match_mask]
+            counts = matched_df.groupby(case_col, sort=False).size()
+            matched_ids = [str(x) for x in counts.index.tolist()]
+            notes_map = {str(cid): f"{int(cnt)}x event cocok" for cid, cnt in counts.items()}
+            highlight_activities = list(matched_activities)
+            scope_lbl = "Simpan case yang memuat"
+        else:
+            final_event_mask = raw_match_mask
+            kept_df = df.loc[final_event_mask]
+            kept_counts = kept_df.groupby(case_col, sort=False).size()
+            matched_ids = [str(x) for x in kept_counts.index.tolist()]
+            notes_map = {
+                str(cid): f"{int(cnt)}/{int(total_ev_per_case.get(cid, cnt))} event dipertahankan"
+                for cid, cnt in kept_counts.items()
+            }
+            highlight_activities = list(matched_activities)
+            scope_lbl = "Simpan event cocok"
+
+        cs_note = "peka huruf" if case_sensitive else "abaikan huruf besar/kecil"
+        rule_desc = (
+            f"Activity Filter ({scope_lbl}): Aktivitas {mode_lbl} '{raw_pattern}' "
+            f"({cs_note}; {len(matched_activities)} aktivitas cocok)."
+        )
+
+    elif rule_type == "lifecycle":
+        scope = (filter_scope or "keep_events").strip().lower()
+        filter_level = "case" if scope == "keep_cases" else "event"
+        has_lc = ctx.report.has_lifecycle and ("lifecycle:transition" in df.columns)
+        if not has_lc:
+            empty_cs = pd.DataFrame(
+                columns=["case_id", "event_count", "duration_days", "first_activity", "last_activity", "detail_note"]
+            )
+            return GenericFilterResult(
+                rule_type=rule_type,
+                rule_description="Lifecycle Filter: Atribut 'lifecycle:transition' tidak tersedia pada dataset aktif.",
+                matching_case_count=0,
+                total_cases_denominator=total_cases,
+                matching_percentage=0.0,
+                mean_duration_days=0.0,
+                case_summary_df=empty_cs,
+                filter_level=filter_level,
+                matching_event_count=0,
+                total_events_denominator=total_events,
+            )
+
+        if lifecycle_values is not None:
+            selected_clean = [str(v).strip() for v in lifecycle_values if str(v).strip()]
+        elif activity_a:
+            selected_clean = [t.strip() for t in str(activity_a).split(",") if t.strip()]
+        else:
+            selected_clean = []
+
+        selected_lower = {v.lower() for v in selected_clean}
+        if not selected_lower:
+            empty_cs = pd.DataFrame(
+                columns=["case_id", "event_count", "duration_days", "first_activity", "last_activity", "detail_note"]
+            )
+            return GenericFilterResult(
+                rule_type=rule_type,
+                rule_description="Lifecycle Filter: Pilih minimal satu nilai lifecycle dari dataset.",
+                matching_case_count=0,
+                total_cases_denominator=total_cases,
+                matching_percentage=0.0,
+                mean_duration_days=0.0,
+                case_summary_df=empty_cs,
+                filter_level=filter_level,
+                matching_event_count=0,
+                total_events_denominator=total_events,
+            )
+
+        uniq_lc = df["lifecycle:transition"].dropna().unique()
+        matched_raw_lc = [v for v in uniq_lc if str(v).strip().lower() in selected_lower]
+        raw_match_mask = (
+            df["lifecycle:transition"].isin(matched_raw_lc).to_numpy(dtype=bool)
+            if matched_raw_lc
+            else np.zeros(total_events, dtype=bool)
+        )
+        total_ev_per_case = df.groupby(case_col, sort=False).size()
+        lc_joined = ", ".join(selected_clean)
+
+        if scope == "exclude_events":
+            final_event_mask = ~raw_match_mask
+            kept_df = df.loc[final_event_mask]
+            kept_counts = kept_df.groupby(case_col, sort=False).size()
+            matched_ids = [str(x) for x in kept_counts.index.tolist()]
+            notes_map = {
+                str(cid): f"{int(cnt)}/{int(total_ev_per_case.get(cid, cnt))} event tersisa"
+                for cid, cnt in kept_counts.items()
+            }
+            highlight_lifecycles = sorted(
+                {
+                    str(v).strip().lower()
+                    for v in uniq_lc
+                    if str(v).strip().lower() not in selected_lower
+                    and str(v).strip().lower() not in {"", "nan", "none", "null", "undefined"}
+                }
+            )
+            scope_lbl = "Kecualikan event cocok"
+        elif scope == "keep_cases":
+            final_event_mask = None
+            matched_df = df.loc[raw_match_mask]
+            counts = matched_df.groupby(case_col, sort=False).size()
+            matched_ids = [str(x) for x in counts.index.tolist()]
+            notes_map = {
+                str(cid): f"{int(cnt)}x event ({lc_joined})"
+                for cid, cnt in counts.items()
+            }
+            highlight_lifecycles = sorted(selected_lower)
+            scope_lbl = "Simpan case yang memuat"
+        else:
+            final_event_mask = raw_match_mask
+            kept_df = df.loc[final_event_mask]
+            kept_counts = kept_df.groupby(case_col, sort=False).size()
+            matched_ids = [str(x) for x in kept_counts.index.tolist()]
+            notes_map = {
+                str(cid): f"{int(cnt)}/{int(total_ev_per_case.get(cid, cnt))} event ({lc_joined})"
+                for cid, cnt in kept_counts.items()
+            }
+            highlight_lifecycles = sorted(selected_lower)
+            scope_lbl = "Simpan event cocok"
+
+        rule_desc = f"Lifecycle Filter ({scope_lbl}): lifecycle:transition ∈ [{lc_joined}]."
+
     if matched_ids:
         matched_cs = cs.reindex(matched_ids).reset_index(drop=True)
         matched_cs["case_id"] = [str(x) for x in matched_ids]
@@ -1303,6 +1553,11 @@ def evaluate_custom_filter(
 
     cnt = len(matched_ids)
     pct = (cnt / total_cases * 100.0) if total_cases > 0 else 0.0
+    if filter_level == "event" and final_event_mask is not None:
+        matching_event_count = int(final_event_mask.sum())
+    else:
+        matching_event_count = int(matched_cs["event_count"].sum()) if matched_ids else 0
+
     return GenericFilterResult(
         rule_type=rule_type,
         rule_description=rule_desc,
@@ -1313,6 +1568,13 @@ def evaluate_custom_filter(
         case_summary_df=matched_cs,
         highlight_activity_a=activity_a,
         highlight_activity_b=activity_b or "",
+        filter_level=filter_level,
+        matching_event_count=matching_event_count,
+        total_events_denominator=total_events,
+        matched_activities=matched_activities,
+        highlight_activities=highlight_activities,
+        highlight_lifecycles=highlight_lifecycles,
+        event_mask=final_event_mask,
     )
 
 
@@ -1401,3 +1663,99 @@ def build_filtered_context(ctx: EventLogContext, matched_case_ids: List[str], la
         total_events=int(len(sub_df)),
     )
     return EventLogContext(sub_df, new_rep)
+
+
+def build_filtered_event_context(
+    ctx: EventLogContext,
+    event_mask: np.ndarray,
+    label: str = "",
+) -> EventLogContext:
+    """Creates an event-level filtered EventLogContext preserving trace order and recomputed lifecycle/resource metadata."""
+    mask_arr = np.asarray(event_mask, dtype=bool)
+    if len(mask_arr) != len(ctx.df):
+        raise ValueError(
+            f"Panjang event_mask ({len(mask_arr)}) tidak sesuai dengan jumlah event ({len(ctx.df)})."
+        )
+
+    sub_df = ctx.df.loc[mask_arr].copy()
+    starts: Optional[np.ndarray] = None
+    ends: Optional[np.ndarray] = None
+    counts: Optional[np.ndarray] = None
+    case_codes: Optional[np.ndarray] = None
+    case_uniques: Optional[pd.Index] = None
+    has_non_chrono = False
+
+    if not sub_df.empty:
+        if ctx._case_slices is not None:
+            sub_df = sub_df.reset_index(drop=True)
+        else:
+            sort_cols = (
+                ["case:concept:name", "_trace_pos"]
+                if "_trace_pos" in sub_df.columns
+                else ["case:concept:name", "time:timestamp"]
+            )
+            sub_df = sub_df.sort_values(sort_cols, kind="mergesort").reset_index(drop=True)
+
+        sub_df["_event_idx"] = np.arange(len(sub_df), dtype=np.int64)
+        case_codes, case_uniques = pd.factorize(sub_df["case:concept:name"], sort=False)
+        is_contiguous = len(case_codes) <= 1 or bool((np.diff(case_codes) >= 0).all())
+        if is_contiguous:
+            change_idx = (
+                np.flatnonzero(np.diff(case_codes)) + 1
+                if len(case_codes) > 1
+                else np.empty(0, dtype=np.int64)
+            )
+            starts = np.concatenate(([0], change_idx))
+            ends = np.concatenate((change_idx, [len(sub_df)]))
+            counts = ends - starts
+            sub_df["_trace_pos"] = np.arange(len(sub_df), dtype=np.int64) - np.repeat(starts, counts) + 1
+
+            ts_arr = sub_df["time:timestamp"].array
+            ts_ticks = ts_arr.asi8 if hasattr(ts_arr, "asi8") else sub_df["time:timestamp"].astype("int64").to_numpy()
+            if len(ts_ticks) > 1:
+                same_case = case_codes[1:] == case_codes[:-1]
+                backwards = same_case & (ts_ticks[1:] < ts_ticks[:-1])
+                if backwards.any():
+                    has_non_chrono = True
+        else:
+            sub_df["_trace_pos"] = sub_df.groupby("case:concept:name", sort=False).cumcount() + 1
+            ts_diffs = sub_df.groupby("case:concept:name", sort=False)["time:timestamp"].diff()
+            if (ts_diffs.dt.total_seconds() < 0).any():
+                has_non_chrono = True
+
+    has_lc = False
+    lc_values: List[str] = []
+    if "lifecycle:transition" in sub_df.columns and not sub_df.empty:
+        lc_vals_raw = sub_df["lifecycle:transition"].dropna().unique()
+        lc_clean = {
+            str(v).strip()
+            for v in lc_vals_raw
+            if str(v).strip().lower() not in {"", "nan", "none", "null", "undefined"}
+        }
+        if lc_clean:
+            has_lc = True
+            lc_values = sorted(lc_clean)
+
+    has_res = False
+    if "org:resource" in sub_df.columns and not sub_df.empty:
+        has_res = any(is_valid_resource(v) for v in sub_df["org:resource"].dropna().unique())
+
+    rep = ctx.report
+    new_rep = replace(
+        rep,
+        total_cases=int(len(case_uniques)) if case_uniques is not None else 0,
+        total_events=int(len(sub_df)),
+        has_lifecycle=has_lc,
+        lifecycle_values=lc_values,
+        has_resource=has_res,
+    )
+    return EventLogContext(
+        sub_df,
+        new_rep,
+        case_codes=case_codes,
+        case_uniques=case_uniques,
+        starts=starts,
+        ends=ends,
+        counts=counts,
+        has_non_chrono=has_non_chrono,
+    )
